@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=1920, height=1080, initial-scale=1.0, user-scalable=no">
+    <title>GallazosTV — Instalador Hisense VIDAA OS</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        html, body {
+            width: 100%; height: 100%;
+            background: radial-gradient(circle at 20% 20%, #152544 0%, #090F1E 55%, #050811 100%);
+            color: #F4F7FC;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+            display: flex; align-items: center; justify-content: center;
+            overflow: hidden;
+        }
+        .card {
+            width: 980px; max-width: 92vw;
+            background: linear-gradient(145deg, rgba(20, 33, 59, 0.96), rgba(10, 17, 32, 0.98));
+            border: 2px solid rgba(232, 189, 98, 0.45);
+            border-radius: 22px;
+            padding: 44px 52px;
+        }
+        .top {
+            display: flex; align-items: center; gap: 24px; margin-bottom: 26px;
+        }
+        .logo {
+            width: 96px; height: 96px; border-radius: 18px; object-fit: contain;
+            background: rgba(8, 13, 24, 0.8); padding: 8px; border: 1px solid rgba(232, 189, 98, 0.35);
+        }
+        .kicker {
+            color: #E8BD62; font-size: 13px; font-weight: 800; letter-spacing: 2.2px; text-transform: uppercase;
+            margin-bottom: 6px;
+        }
+        h1 { font-size: 38px; font-weight: 800; color: #FFFFFF; margin-bottom: 6px; }
+        .sub { color: #A6B4CE; font-size: 17px; line-height: 1.45; }
+        .actions {
+            display: flex; gap: 18px; margin: 28px 0 22px 0;
+        }
+        .btn {
+            flex: 1; height: 68px; border-radius: 14px; border: 2px solid rgba(157, 180, 224, 0.25);
+            background: #14223B; color: #FFFFFF; font-size: 18px; font-weight: 800;
+            letter-spacing: 0.6px; cursor: pointer; display: flex; align-items: center; justify-content: center;
+            outline: none;
+        }
+        .btn-gold {
+            background: linear-gradient(135deg, #F3C96C, #D8A43F);
+            color: #090D16; border-color: #F3C96C;
+        }
+        .btn.focused, .btn:focus {
+            border: 3px solid #FFFFFF;
+            transform: scale(1.02);
+        }
+        .status {
+            min-height: 54px; padding: 14px 18px; border-radius: 12px;
+            background: rgba(7, 12, 24, 0.72); border: 1px solid rgba(157, 180, 224, 0.18);
+            color: #D7E2F6; font-size: 15px; line-height: 1.45; margin-bottom: 20px;
+        }
+        .status.ok { border-color: rgba(125, 214, 165, 0.55); color: #8DE5B4; }
+        .status.warn { border-color: rgba(243, 201, 108, 0.55); color: #F5D587; }
+        .meta {
+            display: flex; justify-content: space-between; color: #8293B2; font-size: 13px;
+            border-top: 1px solid rgba(157, 180, 224, 0.14); padding-top: 16px;
+        }
+    </style>
+</head>
+<body>
+    <div class="card">
+        <div class="top">
+            <img class="logo" src="assets/logo-iptv.png" alt="GallazosTV">
+            <div>
+                <div class="kicker">HISENSE VIDAA OS · EDICIÓN 1:1</div>
+                <h1>GallazosTV</h1>
+                <div class="sub">TV en vivo, Deportes en vivo (zona local + señales en español), Películas con Rotten Tomatoes y Series optimizado para pantallas Hisense VIDAA.</div>
+            </div>
+        </div>
+
+        <div class="actions">
+            <button id="btn-open" class="btn btn-gold focused" tabindex="0">▶ ABRIR GALLAZOSTV AHORA</button>
+            <button id="btn-install" class="btn" tabindex="0">⬇ INSTALAR ÍCONO EN VIDAA OS</button>
+        </div>
+
+        <div id="status-box" class="status">
+            Usa las flechas ◀ ▶ del control remoto y pulsa OK. Si tu televisor Hisense restringe el instalador directo, abre GallazosTV y agrégalo a Favoritos / Pantalla de inicio del navegador VIDAA.
+        </div>
+
+        <div class="meta">
+            <span id="env-info">Entorno: detectando TV Hisense VIDAA…</span>
+            <span>Versión 1.0.0 · Referencia Android TV v1.7.16</span>
+        </div>
+    </div>
+
+    <script>
+    (function () {
+        'use strict';
+        var btnOpen = document.getElementById('btn-open');
+        var btnInstall = document.getElementById('btn-install');
+        var statusBox = document.getElementById('status-box');
+        var envInfo = document.getElementById('env-info');
+        var buttons = [btnOpen, btnInstall];
+        var focusIdx = 0;
+
+        function setFocus(idx) {
+            focusIdx = (idx + buttons.length) % buttons.length;
+            for (var i = 0; i < buttons.length; i++) {
+                buttons[i].classList.toggle('focused', i === focusIdx);
+            }
+            try { buttons[focusIdx].focus(); } catch (e) {}
+        }
+
+        function setStatus(msg, cls) {
+            statusBox.textContent = msg;
+            statusBox.className = 'status' + (cls ? (' ' + cls) : '');
+        }
+
+        var hasInstallApi = (typeof window.Hisense_installApp === 'function') || (typeof window.Hisense_installAppEx === 'function');
+        var model = '';
+        var fw = '';
+        try { if (typeof window.Hisense_GetModelName === 'function') model = window.Hisense_GetModelName() || ''; } catch (e) {}
+        try { if (typeof window.Hisense_GetFirmWareVersion === 'function') fw = window.Hisense_GetFirmWareVersion() || ''; } catch (e) {}
+        envInfo.textContent = 'Entorno: ' + (model || 'Navegador TV / VIDAA') + (fw ? (' · FW ' + fw) : '') + (hasInstallApi ? ' · API Instalador disponible' : ' · Modo WebApp');
+
+        btnOpen.onclick = function () {
+            window.location.href = 'index.html';
+        };
+
+        btnInstall.onclick = function () {
+            var base = window.location.origin + window.location.pathname.replace(/\/[^\/]*$/, '/');
+            var appUrl = base + 'index.html';
+            var iconLarge = base + 'assets/icon-iptv.png';
+            var iconSmall = base + 'assets/logo-iptv.png';
+            if (typeof window.Hisense_installApp === 'function') {
+                try {
+                    window.Hisense_installApp(
+                        'gallazostv_vidaa',
+                        'GallazosTV',
+                        iconLarge,
+                        iconSmall,
+                        iconLarge,
+                        appUrl,
+                        'store'
+                    );
+                    setStatus('¡Listo! Solicitud de instalación enviada a Hisense VIDAA OS. Busca el ícono "GallazosTV" en Mis Apps o pulsa "ABRIR GALLAZOSTV AHORA".', 'ok');
+                    return;
+                } catch (err) {
+                    setStatus('El firmware de esta pantalla bloqueó Hisense_installApp (' + String(err) + '). Usa "ABRIR GALLAZOSTV AHORA" y guárdalo en Favoritos del navegador VIDAA.', 'warn');
+                    return;
+                }
+            }
+            if (typeof window.Hisense_installAppEx === 'function') {
+                try {
+                    window.Hisense_installAppEx('gallazostv_vidaa', 'GallazosTV', iconLarge, iconSmall, iconLarge, appUrl, 'store');
+                    setStatus('¡Listo! Solicitud enviada a Hisense VIDAA OS. Busca "GallazosTV" en Mis Apps.', 'ok');
+                    return;
+                } catch (err2) {
+                    setStatus('No fue posible instalar el acceso directo automáticamente (' + String(err2) + '). Usa "ABRIR GALLAZOSTV AHORA" y guárdalo en Favoritos.', 'warn');
+                    return;
+                }
+            }
+            setStatus('Este firmware/navegador no expone la API Hisense_installApp. Pulsa "ABRIR GALLAZOSTV AHORA" y agrega la página a Favoritos / Pantalla de inicio del navegador VIDAA.', 'warn');
+        };
+
+        document.addEventListener('keydown', function (e) {
+            var code = e.keyCode || e.which;
+            if (code === 37 || code === 38) {
+                e.preventDefault();
+                setFocus(focusIdx - 1);
+            } else if (code === 39 || code === 40) {
+                e.preventDefault();
+                setFocus(focusIdx + 1);
+            } else if (code === 13) {
+                e.preventDefault();
+                buttons[focusIdx].click();
+            } else if (code === 8 || code === 27 || code === 461 || code === 10009) {
+                e.preventDefault();
+                try { if (typeof window.Hisense_exit === 'function') window.Hisense_exit(); else window.close(); } catch (err) {}
+            }
+        });
+
+        setFocus(0);
+    })();
+    </script>
+</body>
+</html>

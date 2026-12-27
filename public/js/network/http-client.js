@@ -1,17 +1,26 @@
 (function (global) {
     'use strict';
 
-    // When served over HTTP/HTTPS (Cloudflare Workers / Pages / local dev),
-    // same-origin /__proxy__ resolves CORS + User-Agent for metadata APIs
-    // (Xtream player_api.php, EPG, Rotten Tomatoes, ESPN, MLB Stats, 6 worldwide sports guides, OpenSubtitles).
+    var CLOUD_PROXY_BASE = 'https://gallazostv-vidaa.choriro.workers.dev/__proxy__';
+
     function hasSameOriginProxy() {
         if (!global.location) return false;
         var proto = global.location.protocol || '';
         return proto === 'http:' || proto === 'https:';
     }
 
+    function proxyEndpointBase() {
+        if (global.location) {
+            var host = (global.location.hostname || '').toLowerCase();
+            if (host === 'localhost' || host === '127.0.0.1' || host.indexOf('workers.dev') !== -1) {
+                return '/__proxy__';
+            }
+        }
+        return CLOUD_PROXY_BASE;
+    }
+
     function proxyUrl(url, maxBytes) {
-        var out = '/__proxy__?url=' + encodeURIComponent(url);
+        var out = proxyEndpointBase() + '?url=' + encodeURIComponent(url);
         if (maxBytes && maxBytes > 0) {
             out += '&max_bytes=' + encodeURIComponent(String(maxBytes));
         }
