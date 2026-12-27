@@ -234,13 +234,7 @@
         },
 
         normalizeMediaBase: function (serverUrl) {
-            var base = (serverUrl || '').trim().replace(/\/+$/, '');
-            // When GallazosTV-VIDAA is hosted on HTTPS (Cloudflare Edge), upgrade http:// media URLs
-            // to https:// so video streams directly from the IPTV provider to the Hisense TV without Mixed Content blocking.
-            if (typeof global.location !== 'undefined' && global.location.protocol === 'https:' && /^http:\/\//i.test(base)) {
-                base = 'https://' + base.slice(7).replace(/:80(\/|$)/, '$1');
-            }
-            return base;
+            return (serverUrl || '').trim().replace(/\/+$/, '');
         },
 
         buildLiveUrl: function (config, streamId, extension) {

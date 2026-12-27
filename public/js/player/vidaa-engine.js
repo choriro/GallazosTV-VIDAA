@@ -32,8 +32,8 @@
         var callbacks = {};
         var isLive = false;
         var currentUrl = '';
-        var liveAttempts = [];
-        var liveAttemptIdx = 0;
+        var attempts = [];
+        var attemptIdx = 0;
         var attemptWatchdog = null;
         var attemptRetryTimer = null;
         var externalCues = [];
@@ -47,6 +47,22 @@
         var mpegtsPlayer = null;
         var hlsPlayer = null;
         var scriptLoadQueue = {};
+
+        function isHttpsPage() {
+            return typeof global.location !== 'undefined' && global.location.protocol === 'https:';
+        }
+
+        function hasSameOriginProxy() {
+            return !!(global.Gallazos && global.Gallazos.HttpClient && typeof global.Gallazos.HttpClient.proxyUrl === 'function' &&
+                typeof global.location !== 'undefined' && (global.location.protocol === 'http:' || global.location.protocol === 'https:'));
+        }
+
+        function buildProxyMediaUrl(rawUrl, useAltUa, rawTs) {
+            var u = '/__proxy__?url=' + encodeURIComponent(rawUrl);
+            if (useAltUa) u += '&alt_ua=1';
+            if (rawTs) u += '&raw_ts=1';
+            return u;
+        }
 
         function ensureVideoEl() {
             if (!videoEl && typeof document !== 'undefined') {
@@ -176,6 +192,12 @@
 
         function classifyFriendlyError(rawErr) {
             var s = String(rawErr || '').toUpperCase();
+            if (!isLive) {
+                if (s.indexOf('MEDIA_ERR_4') !== -1 || s.indexOf('FORMAT') !== -1 || s.indexOf('NOT_SUPPORTED') !== -1) {
+                    return 'Este formato de video (MKV/códec) no es compatible con el navegador web o el servidor rechazó el enlace.';
+                }
+                return 'No se pudo reproducir este contenido (' + String(rawErr || 'Error de red') + ').';
+            }
             if (s.indexOf('MANIFEST') !== -1 || s.indexOf('CONTAINER') !== -1 ||
                 s.indexOf('PARSE') !== -1 || s.indexOf('FORMAT') !== -1 ||
                 s.indexOf('INVALID_URI') !== -1 || s.indexOf('NOT_SUPPORTED') !== -1) {
@@ -220,11 +242,15 @@
             }
         }
 
-        function startHtml5Attempt(url, startMs, attemptKind, sid, onAttemptFail) {
+        function startHtml5Attempt(att, startMs, sid, onAttemptFail) {
             var v = ensureVideoEl();
             if (!v || sid !== openSessionId) return;
             destroyMediaEngines();
             applyAspect(aspectMode);
+
+            var playUrl = att.useProxy
+                ? buildProxyMediaUrl(att.url, !!att.useAltUa, !!att.rawTs)
+                : att.url;
 
             var failedOnce = false;
             var readyFired = false;
@@ -239,22 +265,15 @@
                 try {
                     var pr = target && target.play ? target.play() : null;
                     if (pr && typeof pr.catch === 'function') {
-                        pr.catch(function (err) {
-                            if (err && err.name === 'NotAllowedError') {
-                                // Autoplay policy fallback on browsers; keep video ready
-                                return;
-                            }
-                        });
+                        pr.catch(function () {});
                     }
                 } catch (e) {}
             }
 
-            if (isLive) {
-                clearTimers();
-                attemptWatchdog = setTimeout(function () {
-                    fail('TIMEOUT_LIVE_ATTEMPT');
-                }, 8500);
-            }
+            clearTimers();
+            attemptWatchdog = setTimeout(function () {
+                fail(isLive ? 'TIMEOUT_LIVE_ATTEMPT' : 'TIMEOUT_VOD_ATTEMPT');
+            }, isLive ? 9500 : 14000);
 
             v.style.display = (lastRect.w > 0 && lastRect.h > 0) ? 'block' : 'none';
             v.onloadedmetadata = function () {
@@ -291,8 +310,8 @@
                 fail(code);
             };
 
-            var forceTs = attemptKind === 'PROGRESSIVE_TS' || (!attemptKind && /\.ts(\?|$)/i.test(url));
-            var forceHls = attemptKind === 'HLS' || (!attemptKind && /\.m3u8(\?|$)/i.test(url));
+            var forceTs = att.kind === 'PROGRESSIVE_TS' || (!att.kind && /\.ts(\?|$)/i.test(att.url));
+            var forceHls = att.kind === 'HLS' || (!att.kind && /\.m3u8(\?|$)/i.test(att.url));
 
             if (forceHls) {
                 var startHls = function () {
@@ -303,10 +322,10 @@
                             lowLatencyMode: false,
                             backBufferLength: isLive ? 20 : 60,
                             maxBufferLength: isLive ? 18 : 30,
-                            manifestLoadingTimeOut: 9000,
+                            manifestLoadingTimeOut: 9500,
                             fragLoadingTimeOut: 12000
                         });
-                        hlsPlayer.loadSource(url);
+                        hlsPlayer.loadSource(playUrl);
                         hlsPlayer.attachMedia(v);
                         hlsPlayer.on(global.Hls.Events.MANIFEST_PARSED, function () {
                             if (sid !== openSessionId) return;
@@ -325,7 +344,7 @@
                             }
                         });
                     } else if (v.canPlayType && v.canPlayType('application/vnd.apple.mpegurl')) {
-                        v.src = url;
+                        v.src = playUrl;
                         safePlay(v);
                     } else {
                         fail('HLS_NOT_SUPPORTED');
@@ -340,7 +359,7 @@
                         mpegtsPlayer = global.mpegts.createPlayer({
                             type: 'mpegts',
                             isLive: isLive,
-                            url: url
+                            url: playUrl
                         }, {
                             enableWorker: true,
                             enableStashBuffer: true,
@@ -356,14 +375,14 @@
                         mpegtsPlayer.load();
                         safePlay(mpegtsPlayer);
                     } else {
-                        v.src = url;
+                        v.src = playUrl;
                         safePlay(v);
                     }
                 };
                 if (global.mpegts) startMpegts();
                 else loadScriptOnce('https://cdn.jsdelivr.net/npm/mpegts.js@1.7.3/dist/mpegts.min.js', startMpegts);
             } else {
-                v.src = url;
+                v.src = playUrl;
                 safePlay(v);
             }
         }
@@ -403,73 +422,77 @@
                 currentSubIdx = -1;
                 currentProbedTracks = null;
                 var startMs = opts.startPositionMs || 0;
+                var canDirectHttps = !isHttpsPage() || /^https:\/\//i.test(url);
+                var proxyAvail = hasSameOriginProxy();
 
-                // Hisense VIDAA OS 6-attempt Live TV fallback chain (direct HTTPS, 650ms wakeup pause
-                // for cold/on-demand NFL/MLB/LMP team channels, openSessionId cancellation):
-                // 1) .m3u8 via HLS.js (highest compatibility in VIDAA Chromium/MSE)
-                // 2) .ts via MPEGTS.js
-                // 3) .m3u8 retry after 650ms wakeup pause
-                // 4) .ts retry after 650ms wakeup pause
-                // 5) raw /{user}/{pass}/{id} via MPEGTS.js
-                // 6) .m3u8 forced as raw MPEG-TS via MPEGTS.js
-                liveAttempts = [];
-                liveAttemptIdx = 0;
+                attempts = [];
+                attemptIdx = 0;
+
                 if (isLive) {
+                    // Live TV fallback chain:
+                    // Always uses same-origin proxy for CORS/UA/302-HTTP compatibility in VIDAA browser
+                    // (trying direct HTTPS first only if URL is already https://)
                     if (opts.hlsFallbackUrl) {
-                        liveAttempts.push({ url: opts.hlsFallbackUrl, kind: 'HLS', statusLabel: 'Cargando señal HLS…', delayMs: 0 });
+                        if (proxyAvail) {
+                            attempts.push({ url: opts.hlsFallbackUrl, kind: 'HLS', useProxy: true, useAltUa: false, statusLabel: 'Cargando señal HLS…', delayMs: 0 });
+                        } else if (canDirectHttps) {
+                            attempts.push({ url: opts.hlsFallbackUrl, kind: 'HLS', useProxy: false, useAltUa: false, statusLabel: 'Cargando señal HLS…', delayMs: 0 });
+                        }
                     }
-                    liveAttempts.push({ url: url, kind: 'PROGRESSIVE_TS', statusLabel: 'Probando flujo MPEG-TS…', delayMs: 250 });
+                    attempts.push({ url: url, kind: 'PROGRESSIVE_TS', useProxy: proxyAvail, useAltUa: false, statusLabel: 'Probando flujo MPEG-TS…', delayMs: 250 });
                     if (opts.hlsFallbackUrl) {
-                        liveAttempts.push({ url: opts.hlsFallbackUrl, kind: 'HLS', statusLabel: 'Reintentando señal HLS…', delayMs: 650 });
+                        attempts.push({ url: opts.hlsFallbackUrl, kind: 'HLS', useProxy: proxyAvail, useAltUa: true, statusLabel: 'Reintentando señal HLS…', delayMs: 650 });
                     }
-                    liveAttempts.push({ url: url, kind: 'PROGRESSIVE_TS', statusLabel: 'Reintentando señal TS…', delayMs: 650 });
+                    attempts.push({ url: url, kind: 'PROGRESSIVE_TS', useProxy: proxyAvail, useAltUa: true, statusLabel: 'Reintentando señal TS…', delayMs: 650 });
                     if (opts.rawFallbackUrl) {
-                        liveAttempts.push({ url: opts.rawFallbackUrl, kind: 'PROGRESSIVE_TS', statusLabel: 'Probando señal directa…', delayMs: 300 });
+                        attempts.push({ url: opts.rawFallbackUrl, kind: 'PROGRESSIVE_TS', useProxy: proxyAvail, useAltUa: true, statusLabel: 'Probando señal directa…', delayMs: 300 });
                     }
                     if (opts.hlsFallbackUrl) {
-                        liveAttempts.push({ url: opts.hlsFallbackUrl, kind: 'PROGRESSIVE_TS', statusLabel: 'Forzando formato TS…', delayMs: 300 });
+                        attempts.push({ url: opts.hlsFallbackUrl, kind: 'PROGRESSIVE_TS', useProxy: proxyAvail, useAltUa: true, rawTs: true, statusLabel: 'Forzando formato TS…', delayMs: 300 });
+                    }
+                } else {
+                    // VOD (Movies & Series):
+                    // 1) Try direct HTTPS first if provider URL is https:// (zero proxy load)
+                    // 2) Automatically fall back to same-origin /__proxy__ (handles http://, 302->http:// redirects, VLC UA & Range 206 seeking)
+                    // 3) Retry with alternate ExoPlayer UA if VLC UA is rejected
+                    if (canDirectHttps) {
+                        attempts.push({ url: url, kind: null, useProxy: false, useAltUa: false, statusLabel: 'Cargando video…', delayMs: 0 });
+                    }
+                    if (proxyAvail) {
+                        attempts.push({ url: url, kind: null, useProxy: true, useAltUa: false, statusLabel: 'Conectando señal VOD…', delayMs: 150 });
+                        attempts.push({ url: url, kind: null, useProxy: true, useAltUa: true, statusLabel: 'Reintentando video…', delayMs: 300 });
                     }
                 }
 
-                // Keep <video> mounted across channel zaps (never recreate DOM element)
+                // Keep <video> mounted across zaps (never recreate DOM node)
                 stopInternal(false);
 
-                function tryNextLiveAttempt() {
+                function tryNextAttempt() {
                     if (sid !== openSessionId) return true;
                     clearTimers();
-                    if (isLive && liveAttemptIdx + 1 < liveAttempts.length) {
-                        liveAttemptIdx++;
-                        var next = liveAttempts[liveAttemptIdx];
+                    if (attemptIdx + 1 < attempts.length) {
+                        attemptIdx++;
+                        var next = attempts[attemptIdx];
                         if (callbacks.onFallback) callbacks.onFallback(next.statusLabel);
                         attemptRetryTimer = setTimeout(function () {
                             attemptRetryTimer = null;
                             if (sid !== openSessionId) return;
                             stopInternal(false);
-                            runAttempt(next);
-                        }, next.delayMs || 250);
+                            startHtml5Attempt(next, startMs, sid, tryNextAttempt);
+                        }, next.delayMs || 200);
                         return true;
                     }
                     return false;
                 }
 
-                function runAttempt(att) {
-                    if (sid !== openSessionId) return;
-                    var targetUrl = att ? att.url : url;
-                    var targetKind = att ? att.kind : null;
-                    startHtml5Attempt(targetUrl, startMs, targetKind, sid, tryNextLiveAttempt);
-                }
+                startHtml5Attempt(attempts[0], startMs, sid, tryNextAttempt);
 
-                if (isLive) {
-                    runAttempt(liveAttempts[0]);
-                } else {
-                    runAttempt(null);
-                    if (global.Gallazos && global.Gallazos.ContainerProbe && typeof global.Gallazos.ContainerProbe.probe === 'function') {
-                        global.Gallazos.ContainerProbe.probe(url).then(function (probed) {
-                            if (sid !== openSessionId || !probed) return;
-                            currentProbedTracks = probed;
-                            refreshTracks();
-                        }).catch(function () {});
-                    }
+                if (!isLive && global.Gallazos && global.Gallazos.ContainerProbe && typeof global.Gallazos.ContainerProbe.probe === 'function') {
+                    global.Gallazos.ContainerProbe.probe(url).then(function (probed) {
+                        if (sid !== openSessionId || !probed) return;
+                        currentProbedTracks = probed;
+                        refreshTracks();
+                    }).catch(function () {});
                 }
             },
 

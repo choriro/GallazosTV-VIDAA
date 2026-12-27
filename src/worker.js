@@ -1,9 +1,8 @@
-// GallazosTV VIDAA OS — Cloudflare Worker (Edge-Cached Static Assets + CORS Metadata Proxy)
+// GallazosTV VIDAA OS — Cloudflare Worker (Edge-Cached Static Assets + CORS/HLS/Range Proxy)
 // Serves the HTML5 TV app at https://gallazostv-vidaa.choriro.workers.dev
-// and proxies lightweight JSON/HTML/text API requests (Xtream player_api.php, EPG,
-// Rotten Tomatoes, ESPN US/MX, MLB Stats, 6 worldwide sports guides, OpenSubtitles)
-// so Hisense VIDAA TVs never hit CORS blocks.
-// Video streams play directly over HTTPS from the IPTV provider to the TV.
+// and proxies API requests + automatic fallback media requests (HLS .m3u8 rewriting,
+// HTTP->HTTPS bridge, Range 206 seeking, VLC/Alt User-Agent) so Hisense VIDAA TVs
+// never fail on Mixed Content, CORS, or 302 HTTP load-balancer redirects.
 
 const STATIC_ORIGIN = 'https://raw.githubusercontent.com/choriro/GallazosTV-VIDAA/main/public';
 
@@ -81,6 +80,35 @@ function selectUserAgent(targetUrl, hostname, useAltUa) {
     return VLC_UA;
 }
 
+function rewriteM3u8Text(playlistText, baseUrl, altFlag) {
+    const lines = playlistText.split(/\r?\n/);
+    const out = [];
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const trimmed = line.trim();
+        if (!trimmed) {
+            out.push('');
+        } else if (trimmed.startsWith('#')) {
+            out.push(line.replace(/URI="([^"]+)"/g, (_m, uri) => {
+                try {
+                    const abs = new URL(uri, baseUrl).toString();
+                    return 'URI="/__proxy__?url=' + encodeURIComponent(abs) + altFlag + '"';
+                } catch {
+                    return _m;
+                }
+            }));
+        } else {
+            try {
+                const abs = new URL(trimmed, baseUrl).toString();
+                out.push('/__proxy__?url=' + encodeURIComponent(abs) + altFlag);
+            } catch {
+                out.push(line);
+            }
+        }
+    }
+    return out.join('\n') + '\n';
+}
+
 async function handleProxy(request) {
     if (request.method === 'OPTIONS') {
         return new Response(null, { status: 204, headers: corsHeaders() });
@@ -122,10 +150,13 @@ async function handleProxy(request) {
     }
 
     const useAltUa = reqUrl.searchParams.get('alt_ua') === '1' || request.headers.get('X-Alt-UA') === '1';
+    const rawTsMode = reqUrl.searchParams.get('raw_ts') === '1';
     const maxBytes = parseInt(reqUrl.searchParams.get('max_bytes') || '0', 10) || 0;
     const lowHost = target.hostname.toLowerCase();
     const isRt = lowHost.includes('rottentomatoes.com');
     const isXtreamApi = target.pathname.toLowerCase().includes('player_api.php');
+    const isMediaStream = /\.(ts|m3u8|mp4|mkv|avi|mov|webm|m4v)(\?|$)/i.test(target.pathname) ||
+        target.pathname.includes('/live/') || target.pathname.includes('/movie/') || target.pathname.includes('/series/');
 
     const forwardHeaders = new Headers();
     forwardHeaders.set('User-Agent', selectUserAgent(target.toString(), target.hostname, useAltUa));
@@ -147,7 +178,7 @@ async function handleProxy(request) {
         bodyBuf = await request.arrayBuffer();
     }
 
-    const timeoutMs = isXtreamApi ? 24000 : (lowHost.includes('espn.com') || lowHost.includes('mlb.com') || isRt ? 9000 : 14000);
+    const timeoutMs = isMediaStream ? 25000 : (isXtreamApi ? 24000 : (lowHost.includes('espn.com') || lowHost.includes('mlb.com') || isRt ? 9000 : 14000));
     const uaAttempts = [forwardHeaders.get('User-Agent')];
     if (isXtreamApi && uaAttempts[0] !== CHROME_UA) {
         uaAttempts.push(CHROME_UA);
@@ -168,9 +199,75 @@ async function handleProxy(request) {
             });
             clearTimeout(timer);
 
+            const upstreamCt = (upstream.headers.get('Content-Type') || '').toLowerCase();
+            const finalUrl = upstream.url || target.toString();
+            const looksLikeM3u8 = !rawTsMode && request.method === 'GET' && (
+                finalUrl.toLowerCase().includes('.m3u8') ||
+                target.pathname.toLowerCase().endsWith('.m3u8') ||
+                upstreamCt.includes('mpegurl')
+            );
+
+            // Inspect first chunk of .m3u8 URLs: rewrite if real #EXTM3U playlist, otherwise stream raw MPEG-TS without buffering!
+            if (looksLikeM3u8 && upstream.ok && upstream.body) {
+                const reader = upstream.body.getReader();
+                const first = await reader.read();
+                const firstChunk = first.value || new Uint8Array(0);
+                const headText = new TextDecoder('utf-8', { fatal: false }).decode(firstChunk.subarray(0, 512)).replace(/^\uFEFF/, '').trimStart();
+                if (headText.startsWith('#EXTM3U')) {
+                    const chunks = [firstChunk];
+                    let totalLen = firstChunk.byteLength;
+                    while (!first.done && totalLen < 512 * 1024) {
+                        const nxt = await reader.read();
+                        if (nxt.done) break;
+                        if (nxt.value) {
+                            chunks.push(nxt.value);
+                            totalLen += nxt.value.byteLength;
+                        }
+                    }
+                    const merged = new Uint8Array(totalLen);
+                    let off = 0;
+                    for (const c of chunks) { merged.set(c, off); off += c.byteLength; }
+                    const fullText = new TextDecoder('utf-8', { fatal: false }).decode(merged);
+                    const altFlag = useAltUa ? '&alt_ua=1' : '';
+                    const rewritten = rewriteM3u8Text(fullText, finalUrl, altFlag);
+                    return new Response(rewritten, {
+                        status: upstream.status,
+                        headers: corsHeaders({
+                            'Content-Type': 'application/vnd.apple.mpegurl',
+                            'Cache-Control': 'no-store'
+                        })
+                    });
+                }
+                // Raw MPEG-TS bytes on an .m3u8 URL: stream firstChunk + remaining bytes live!
+                const passthrough = new ReadableStream({
+                    start(ctrl) {
+                        if (firstChunk.byteLength > 0) ctrl.enqueue(firstChunk);
+                    },
+                    async pull(ctrl) {
+                        try {
+                            const { done, value } = await reader.read();
+                            if (done) ctrl.close();
+                            else if (value) ctrl.enqueue(value);
+                        } catch (e) {
+                            ctrl.error(e);
+                        }
+                    },
+                    cancel() {
+                        try { reader.cancel(); } catch {}
+                    }
+                });
+                return new Response(passthrough, {
+                    status: upstream.status,
+                    headers: corsHeaders({
+                        'Content-Type': upstream.headers.get('Content-Type') || 'video/mp2t',
+                        'Cache-Control': 'no-store'
+                    })
+                });
+            }
+
             const outHeaders = corsHeaders({
                 'Content-Type': upstream.headers.get('Content-Type') || 'application/octet-stream',
-                'Cache-Control': isXtreamApi ? 'no-store' : 'public, max-age=120'
+                'Cache-Control': (isXtreamApi || isMediaStream) ? 'no-store' : 'public, max-age=120'
             });
             for (const pass of ['Content-Range', 'Accept-Ranges']) {
                 const v = upstream.headers.get(pass);
@@ -225,7 +322,6 @@ async function handleStaticAsset(request, env) {
     if (pathname === '/' || pathname === '') pathname = '/index.html';
     if (pathname === '/install') pathname = '/install.html';
 
-    // Reject path traversal
     if (pathname.includes('..') || pathname.includes('\\')) {
         return new Response('Forbidden', { status: 403 });
     }
@@ -248,7 +344,7 @@ async function handleStaticAsset(request, env) {
         headers: { 'User-Agent': 'GallazosTV-VIDAA-Edge/1.0' },
         cf: {
             cacheEverything: true,
-            cacheTtl: isMediaAsset ? 86400 : 180
+            cacheTtl: isMediaAsset ? 86400 : 120
         }
     });
 
@@ -258,7 +354,7 @@ async function handleStaticAsset(request, env) {
 
     const headers = corsHeaders({
         'Content-Type': contentTypeForPath(pathname),
-        'Cache-Control': isMediaAsset ? 'public, max-age=86400' : 'public, max-age=180'
+        'Cache-Control': isMediaAsset ? 'public, max-age=86400' : 'no-cache, must-revalidate'
     });
     return new Response(upstreamResp.body, {
         status: 200,
@@ -278,7 +374,7 @@ export default {
             return new Response(JSON.stringify({
                 ok: true,
                 app: 'GallazosTV-VIDAA',
-                version: '1.0.0',
+                version: '1.0.1',
                 reference: 'Android TV v1.7.16 (1048f80)'
             }), {
                 status: 200,
