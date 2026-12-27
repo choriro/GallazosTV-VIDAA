@@ -258,6 +258,11 @@
                 if (sid !== openSessionId || failedOnce || readyFired) return;
                 failedOnce = true;
                 clearTimers();
+                try {
+                    var stamp = new Date().toISOString().slice(0, 19).replace('T', ' ');
+                    var modeTag = (isLive ? 'LIVE' : 'VOD') + (att.useProxy ? '[PROXY]' : '[DIRECT]') + '[' + (att.kind || 'NATIVE') + ']';
+                    localStorage.setItem('gallazos_last_error_v1', '[' + stamp + '] ' + modeTag + ': ' + String(errMsg || 'Error'));
+                } catch (e) {}
                 if (onAttemptFail && onAttemptFail(errMsg)) return;
                 if (callbacks.onError) callbacks.onError(classifyFriendlyError(errMsg));
             }
@@ -430,25 +435,38 @@
 
                 if (isLive) {
                     // Live TV fallback chain:
-                    // Always uses same-origin proxy for CORS/UA/302-HTTP compatibility in VIDAA browser
-                    // (trying direct HTTPS first only if URL is already https://)
+                    // 1) Proxied .m3u8 HLS (solves HTTP, CORS, 302->HTTP & VLC UA)
+                    // 2) Direct HTTPS .m3u8 HLS (if provider blocks datacenter proxy IPs but allows home HTTPS)
+                    // 3) Proxied .ts MPEG-TS (VLC UA)
+                    // 4) Direct HTTPS .ts MPEG-TS (if URL is https://)
+                    // 5) Proxied .m3u8 HLS retry after 650ms wakeup pause (alt UA)
+                    // 6) Proxied .ts MPEG-TS retry after 650ms wakeup pause (alt UA)
+                    // 7) Proxied raw URL + .m3u8 forced as raw MPEG-TS
                     if (opts.hlsFallbackUrl) {
                         if (proxyAvail) {
                             attempts.push({ url: opts.hlsFallbackUrl, kind: 'HLS', useProxy: true, useAltUa: false, statusLabel: 'Cargando señal HLS…', delayMs: 0 });
-                        } else if (canDirectHttps) {
-                            attempts.push({ url: opts.hlsFallbackUrl, kind: 'HLS', useProxy: false, useAltUa: false, statusLabel: 'Cargando señal HLS…', delayMs: 0 });
+                        }
+                        if (canDirectHttps) {
+                            attempts.push({ url: opts.hlsFallbackUrl, kind: 'HLS', useProxy: false, useAltUa: false, statusLabel: 'Probando HLS directo…', delayMs: 150 });
                         }
                     }
-                    attempts.push({ url: url, kind: 'PROGRESSIVE_TS', useProxy: proxyAvail, useAltUa: false, statusLabel: 'Probando flujo MPEG-TS…', delayMs: 250 });
-                    if (opts.hlsFallbackUrl) {
-                        attempts.push({ url: opts.hlsFallbackUrl, kind: 'HLS', useProxy: proxyAvail, useAltUa: true, statusLabel: 'Reintentando señal HLS…', delayMs: 650 });
+                    if (proxyAvail) {
+                        attempts.push({ url: url, kind: 'PROGRESSIVE_TS', useProxy: true, useAltUa: false, statusLabel: 'Probando flujo MPEG-TS…', delayMs: 250 });
                     }
-                    attempts.push({ url: url, kind: 'PROGRESSIVE_TS', useProxy: proxyAvail, useAltUa: true, statusLabel: 'Reintentando señal TS…', delayMs: 650 });
-                    if (opts.rawFallbackUrl) {
-                        attempts.push({ url: opts.rawFallbackUrl, kind: 'PROGRESSIVE_TS', useProxy: proxyAvail, useAltUa: true, statusLabel: 'Probando señal directa…', delayMs: 300 });
+                    if (canDirectHttps) {
+                        attempts.push({ url: url, kind: 'PROGRESSIVE_TS', useProxy: false, useAltUa: false, statusLabel: 'Probando TS directo…', delayMs: 150 });
                     }
-                    if (opts.hlsFallbackUrl) {
-                        attempts.push({ url: opts.hlsFallbackUrl, kind: 'PROGRESSIVE_TS', useProxy: proxyAvail, useAltUa: true, rawTs: true, statusLabel: 'Forzando formato TS…', delayMs: 300 });
+                    if (opts.hlsFallbackUrl && proxyAvail) {
+                        attempts.push({ url: opts.hlsFallbackUrl, kind: 'HLS', useProxy: true, useAltUa: true, statusLabel: 'Reintentando señal HLS…', delayMs: 650 });
+                    }
+                    if (proxyAvail) {
+                        attempts.push({ url: url, kind: 'PROGRESSIVE_TS', useProxy: true, useAltUa: true, statusLabel: 'Reintentando señal TS…', delayMs: 650 });
+                    }
+                    if (opts.rawFallbackUrl && proxyAvail) {
+                        attempts.push({ url: opts.rawFallbackUrl, kind: 'PROGRESSIVE_TS', useProxy: true, useAltUa: true, statusLabel: 'Probando señal directa…', delayMs: 300 });
+                    }
+                    if (opts.hlsFallbackUrl && proxyAvail) {
+                        attempts.push({ url: opts.hlsFallbackUrl, kind: 'PROGRESSIVE_TS', useProxy: true, useAltUa: true, rawTs: true, statusLabel: 'Forzando formato TS…', delayMs: 300 });
                     }
                 } else {
                     // VOD (Movies & Series):
