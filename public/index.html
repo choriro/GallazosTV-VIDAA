@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=1920, height=1080, initial-scale=1.0, user-scalable=no">
+    <title>GallazosTV</title>
+    <link rel="icon" type="image/png" href="assets/logo-iptv.png">
+    <link rel="stylesheet" href="css/theme.css">
+    <link rel="stylesheet" href="css/layout.css">
+    <link rel="stylesheet" href="css/player.css">
+</head>
+<body>
+    <div id="app-root">
+        <aside id="sidebar"></aside>
+        <div id="main-column">
+            <header id="top-bar"></header>
+            <main id="main-content" data-scroll-id="main-content"></main>
+            <footer id="footer-bar"></footer>
+        </div>
+    </div>
+
+    <video id="html5-fallback-video" playsinline></video>
+    <div id="subtitle-overlay" class="subtitle-overlay"></div>
+    <div id="player-overlay"></div>
+    <div id="toast-banner"></div>
+
+    <!-- Core -->
+    <script src="js/core/safe-logger.js"></script>
+    <script src="js/core/time-epg-utils.js"></script>
+    <script src="js/core/title-normalizer.js"></script>
+
+    <!-- Storage -->
+    <script src="js/storage/credentials-store.js"></script>
+    <script src="js/storage/catalog-snapshot-store.js"></script>
+    <script src="js/storage/epg-cache-store.js"></script>
+    <script src="js/storage/tmdb-cache-store.js"></script>
+    <script src="js/storage/user-state-store.js"></script>
+
+    <!-- Network -->
+    <script src="js/network/http-client.js"></script>
+    <script src="js/network/xtream-api.js"></script>
+    <script src="js/network/tmdb-api.js"></script>
+    <script src="js/network/opensubtitles-api.js"></script>
+    <script src="js/network/sports-api.js"></script>
+    <script src="js/network/rotten-tomatoes.js"></script>
+
+    <!-- Navigation -->
+    <script src="js/navigation/nav-models.js"></script>
+    <script src="js/navigation/nav-controller.js"></script>
+    <script src="js/navigation/focus-manager.js"></script>
+
+    <!-- Player (Hisense VIDAA OS HTML5 + HLS.js + MPEGTS.js) -->
+    <script src="js/player/container-probe.js"></script>
+    <script src="js/player/track-inspector.js"></script>
+    <script src="js/player/vidaa-engine.js"></script>
+    <script src="js/player/player-controller.js"></script>
+
+    <!-- State -->
+    <script src="js/state/app-state.js"></script>
+
+    <!-- UI -->
+    <script src="js/ui/components.js"></script>
+    <script src="js/ui/home-screen.js"></script>
+    <script src="js/ui/live-screen.js"></script>
+    <script src="js/ui/sports-screen.js"></script>
+    <script src="js/ui/catalog-detail-screens.js"></script>
+    <script src="js/ui/utility-screens.js"></script>
+    <script src="js/ui/player-overlay.js"></script>
+
+    <!-- Bootstrap -->
+    <script src="js/main.js"></script>
+</body>
+</html>

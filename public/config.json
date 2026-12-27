@@ -1,0 +1,13 @@
+{
+  "appId": "gallazostv.vidaa",
+  "name": "GallazosTV",
+  "version": "1.0.0",
+  "platform": "VIDAA OS",
+  "entry": "index.html",
+  "installEntry": "install.html",
+  "resolution": "1920x1080",
+  "icons": {
+    "small": "assets/logo-iptv.png",
+    "large": "assets/icon-iptv.png"
+  }
+}
