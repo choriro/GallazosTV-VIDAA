@@ -5,8 +5,8 @@
     var HttpClient = global.Gallazos.HttpClient;
 
     var ESPN_HOSTS = [
-        'https://site.web.api.espn.com',
-        'https://site.api.espn.com'
+        'https://site.api.espn.com',
+        'https://site.web.api.espn.com'
     ];
     var ESPN_MAX_CONCURRENT = 4;
     var GUIDE_MAX_CONCURRENT = 2;
