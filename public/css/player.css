@@ -21,7 +21,7 @@
 
 .subtitle-overlay {
     position: fixed;
-    bottom: 4.5%;
+    bottom: 8%;
     left: 50%;
     transform: translateX(-50%);
     max-width: 82%;
