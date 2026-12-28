@@ -1,8 +1,9 @@
-// GallazosTV VIDAA OS — Cloudflare Worker (Edge-Cached Static Assets + CORS/HLS/Range Proxy)
-// Serves the HTML5 TV app at https://gallazostv-vidaa.choriro.workers.dev
-// and proxies API requests + automatic fallback media requests (HLS .m3u8 rewriting,
-// HTTP->HTTPS bridge, Range 206 seeking, VLC/Alt User-Agent) so Hisense VIDAA TVs
-// never fail on Mixed Content, CORS, or 302 HTTP load-balancer redirects.
+// GallazosTV VIDAA OS — Cloudflare Worker (Edge-Cached Static Assets + CORS/HLS/Range/Raw-IP Proxy)
+// Uses Cloudflare's official `cloudflare:sockets` TCP API to seamlessly follow
+// Xtream IPTV 302 redirects to raw IPv4 media balancers (e.g. http://<IP>:25461/...)
+// that standard Workers fetch() rejects with error 1003.
+
+import { connect } from 'cloudflare:sockets';
 
 const STATIC_ORIGIN = 'https://raw.githubusercontent.com/choriro/GallazosTV-VIDAA/main/public';
 
@@ -50,6 +51,10 @@ function contentTypeForPath(pathname) {
     if (p.endsWith('.svg')) return 'image/svg+xml';
     if (p.endsWith('.ico')) return 'image/x-icon';
     return 'application/octet-stream';
+}
+
+function isIpv4Literal(hostname) {
+    return /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(String(hostname || ''));
 }
 
 function isBlockedPrivateHost(hostname) {
@@ -107,6 +112,278 @@ function rewriteM3u8Text(playlistText, baseUrl, altFlag) {
         }
     }
     return out.join('\n') + '\n';
+}
+
+function concatBytes(a, b) {
+    if (!a || a.byteLength === 0) return b;
+    if (!b || b.byteLength === 0) return a;
+    const out = new Uint8Array(a.byteLength + b.byteLength);
+    out.set(a, 0);
+    out.set(b, a.byteLength);
+    return out;
+}
+
+function findDoubleCrlf(buf) {
+    for (let i = 0; i <= buf.byteLength - 4; i++) {
+        if (buf[i] === 13 && buf[i + 1] === 10 && buf[i + 2] === 13 && buf[i + 3] === 10) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+function findCrlf(buf, start) {
+    for (let i = start; i <= buf.byteLength - 2; i++) {
+        if (buf[i] === 13 && buf[i + 1] === 10) return i;
+    }
+    return -1;
+}
+
+// Streaming HTTP/1.1 client over Cloudflare Workers official TCP socket API (`cloudflare:sockets`).
+// Handles raw public IPv4 URLs (including non-standard IPTV ports like 25461), Range 206, and chunked transfer decoding.
+async function socketHttpFetch(targetUrl, method, headersObj, timeoutMs) {
+    const u = new URL(targetUrl);
+    if (isBlockedPrivateHost(u.hostname)) {
+        throw new Error('Blocked private host');
+    }
+    const isHttps = u.protocol === 'https:';
+    const port = u.port ? parseInt(u.port, 10) : (isHttps ? 443 : 80);
+    if (port === 25) throw new Error('Port 25 blocked');
+
+    const socket = connect(
+        { hostname: u.hostname, port },
+        { secureTransport: isHttps ? 'on' : 'off', allowHalfOpen: false }
+    );
+
+    const pathAndQuery = (u.pathname || '/') + (u.search || '');
+    const hostHeader = u.port ? `${u.hostname}:${u.port}` : u.hostname;
+    let reqLines = `${method} ${pathAndQuery} HTTP/1.1\r\nHost: ${hostHeader}\r\nConnection: close\r\nAccept-Encoding: identity\r\n`;
+    for (const [k, v] of Object.entries(headersObj || {})) {
+        if (v !== undefined && v !== null && k.toLowerCase() !== 'accept-encoding') {
+            const cleanVal = String(v).replace(/[\r\n]/g, '');
+            reqLines += `${k}: ${cleanVal}\r\n`;
+        }
+    }
+    reqLines += '\r\n';
+
+    const hdrTimeout = Math.max(4000, timeoutMs || 15000);
+    let timedOut = false;
+    const hdrTimer = setTimeout(() => {
+        timedOut = true;
+        try { socket.close(); } catch {}
+    }, hdrTimeout);
+
+    const writer = socket.writable.getWriter();
+    await writer.write(new TextEncoder().encode(reqLines));
+    writer.releaseLock();
+
+    const reader = socket.readable.getReader();
+    let headerBuf = new Uint8Array(0);
+    let headerEnd = -1;
+    try {
+        while (headerEnd === -1) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength > 0) {
+                headerBuf = concatBytes(headerBuf, value);
+                headerEnd = findDoubleCrlf(headerBuf);
+                if (headerBuf.byteLength > 65536) {
+                    try { socket.close(); } catch {}
+                    throw new Error('HTTP response header too large');
+                }
+            }
+        }
+    } finally {
+        clearTimeout(hdrTimer);
+    }
+    if (timedOut) {
+        throw new Error('Upstream TCP timeout');
+    }
+    if (headerEnd === -1) {
+        try { socket.close(); } catch {}
+        throw new Error('Incomplete HTTP response headers');
+    }
+
+    const headStr = new TextDecoder('latin1').decode(headerBuf.subarray(0, headerEnd));
+    const initialBody = headerBuf.subarray(headerEnd + 4);
+    const lines = headStr.split('\r\n');
+    const statusMatch = /^HTTP\/\d+\.\d+\s+(\d{3})/.exec(lines[0] || '');
+    const status = statusMatch ? parseInt(statusMatch[1], 10) : 502;
+    const respHeaders = new Headers();
+    for (let i = 1; i < lines.length; i++) {
+        const colon = lines[i].indexOf(':');
+        if (colon > 0) {
+            const name = lines[i].slice(0, colon).trim();
+            const val = lines[i].slice(colon + 1).trim();
+            if (name) {
+                try { respHeaders.append(name, val); } catch {}
+            }
+        }
+    }
+
+    if (method === 'HEAD' || (status >= 300 && status < 400)) {
+        try { await reader.cancel(); } catch {}
+        try { socket.close(); } catch {}
+        return { status, headers: respHeaders, url: targetUrl, body: null, ok: status >= 200 && status < 300 };
+    }
+
+    const isChunked = (respHeaders.get('transfer-encoding') || '').toLowerCase().includes('chunked');
+    let bodyStream;
+
+    if (!isChunked) {
+        bodyStream = new ReadableStream({
+            start(ctrl) {
+                if (initialBody.byteLength > 0) ctrl.enqueue(initialBody);
+            },
+            async pull(ctrl) {
+                try {
+                    const { done, value } = await reader.read();
+                    if (done) {
+                        try { socket.close(); } catch {}
+                        ctrl.close();
+                    } else if (value && value.byteLength > 0) {
+                        ctrl.enqueue(value);
+                    }
+                } catch (e) {
+                    try { socket.close(); } catch {}
+                    ctrl.error(e);
+                }
+            },
+            cancel() {
+                try { reader.cancel(); } catch {}
+                try { socket.close(); } catch {}
+            }
+        });
+    } else {
+        // Streaming HTTP/1.1 chunked transfer decoder (preserves pure MPEG-TS / HLS / MP4 bytes)
+        let pending = initialBody;
+        let state = 'SIZE'; // SIZE | DATA | TRAILING_CRLF | DONE
+        let chunkRemaining = 0;
+
+        bodyStream = new ReadableStream({
+            async pull(ctrl) {
+                try {
+                    while (true) {
+                        if (state === 'DONE') {
+                            try { socket.close(); } catch {}
+                            ctrl.close();
+                            return;
+                        }
+                        if (state === 'SIZE') {
+                            const nl = findCrlf(pending, 0);
+                            if (nl >= 0) {
+                                const sizeLine = new TextDecoder('ascii').decode(pending.subarray(0, nl)).split(';')[0].trim();
+                                pending = pending.subarray(nl + 2);
+                                const sz = parseInt(sizeLine, 16);
+                                if (isNaN(sz) || sz <= 0) {
+                                    state = 'DONE';
+                                    continue;
+                                }
+                                chunkRemaining = sz;
+                                state = 'DATA';
+                                continue;
+                            }
+                        } else if (state === 'DATA') {
+                            if (pending.byteLength > 0) {
+                                const take = Math.min(chunkRemaining, pending.byteLength);
+                                const out = pending.subarray(0, take);
+                                pending = pending.subarray(take);
+                                chunkRemaining -= take;
+                                if (chunkRemaining === 0) state = 'TRAILING_CRLF';
+                                ctrl.enqueue(out);
+                                return;
+                            }
+                        } else if (state === 'TRAILING_CRLF') {
+                            if (pending.byteLength >= 2) {
+                                pending = pending.subarray(2);
+                                state = 'SIZE';
+                                continue;
+                            }
+                        }
+                        const { done, value } = await reader.read();
+                        if (done) {
+                            state = 'DONE';
+                            continue;
+                        }
+                        if (value && value.byteLength > 0) {
+                            pending = concatBytes(pending, value);
+                        }
+                    }
+                } catch (e) {
+                    try { socket.close(); } catch {}
+                    ctrl.error(e);
+                }
+            },
+            cancel() {
+                try { reader.cancel(); } catch {}
+                try { socket.close(); } catch {}
+            }
+        });
+    }
+
+    return {
+        status,
+        headers: respHeaders,
+        url: targetUrl,
+        body: bodyStream,
+        ok: status >= 200 && status < 300
+    };
+}
+
+// Unified fetch that follows up to 5 redirects manually and automatically switches to
+// `socketHttpFetch` whenever the initial URL or any 302 Location points to a raw public IPv4 address.
+async function smartUpstreamFetch(initialUrl, method, forwardHeaders, bodyBuf, timeoutMs) {
+    let currentUrl = initialUrl;
+    for (let hop = 0; hop < 6; hop++) {
+        const u = new URL(currentUrl);
+        if (isBlockedPrivateHost(u.hostname)) {
+            throw new Error('Blocked private redirect target');
+        }
+
+        let resp;
+        if (isIpv4Literal(u.hostname) && (method === 'GET' || method === 'HEAD')) {
+            const hObj = {};
+            forwardHeaders.forEach((v, k) => { hObj[k] = v; });
+            resp = await socketHttpFetch(currentUrl, method, hObj, timeoutMs);
+        } else {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), timeoutMs);
+            try {
+                const rawResp = await fetch(currentUrl, {
+                    method,
+                    headers: forwardHeaders,
+                    body: hop === 0 ? bodyBuf : undefined,
+                    redirect: 'manual',
+                    signal: controller.signal
+                });
+                clearTimeout(timer);
+                resp = {
+                    status: rawResp.status,
+                    headers: rawResp.headers,
+                    url: currentUrl,
+                    body: rawResp.body,
+                    ok: rawResp.ok
+                };
+            } catch (err) {
+                clearTimeout(timer);
+                throw err;
+            }
+        }
+
+        if (resp.status >= 300 && resp.status < 400) {
+            const loc = resp.headers.get('location');
+            if (!loc) return resp;
+            try { if (resp.body) await resp.body.cancel(); } catch {}
+            currentUrl = new URL(loc, currentUrl).toString();
+            if (resp.status === 303) {
+                method = 'GET';
+                bodyBuf = undefined;
+            }
+            continue;
+        }
+        return resp;
+    }
+    throw new Error('Too many redirects');
 }
 
 async function handleProxy(request) {
@@ -186,18 +463,9 @@ async function handleProxy(request) {
 
     let lastErr = null;
     for (let i = 0; i < uaAttempts.length; i++) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
         try {
             forwardHeaders.set('User-Agent', uaAttempts[i]);
-            const upstream = await fetch(target.toString(), {
-                method: request.method,
-                headers: forwardHeaders,
-                body: bodyBuf,
-                redirect: 'follow',
-                signal: controller.signal
-            });
-            clearTimeout(timer);
+            const upstream = await smartUpstreamFetch(target.toString(), request.method, forwardHeaders, bodyBuf, timeoutMs);
 
             const upstreamCt = (upstream.headers.get('Content-Type') || '').toLowerCase();
             const finalUrl = upstream.url || target.toString();
@@ -207,16 +475,22 @@ async function handleProxy(request) {
                 upstreamCt.includes('mpegurl')
             );
 
-            // Inspect first chunk of .m3u8 URLs: rewrite if real #EXTM3U playlist, otherwise stream raw MPEG-TS without buffering!
             if (looksLikeM3u8 && upstream.ok && upstream.body) {
                 const reader = upstream.body.getReader();
-                const first = await reader.read();
-                const firstChunk = first.value || new Uint8Array(0);
+                let firstChunk = new Uint8Array(0);
+                let firstDone = false;
+                while (firstChunk.byteLength < 16 && !firstDone) {
+                    const step = await reader.read();
+                    if (step.done) { firstDone = true; break; }
+                    if (step.value && step.value.byteLength > 0) {
+                        firstChunk = concatBytes(firstChunk, step.value);
+                    }
+                }
                 const headText = new TextDecoder('utf-8', { fatal: false }).decode(firstChunk.subarray(0, 512)).replace(/^\uFEFF/, '').trimStart();
                 if (headText.startsWith('#EXTM3U')) {
                     const chunks = [firstChunk];
                     let totalLen = firstChunk.byteLength;
-                    while (!first.done && totalLen < 512 * 1024) {
+                    while (!firstDone && totalLen < 512 * 1024) {
                         const nxt = await reader.read();
                         if (nxt.done) break;
                         if (nxt.value) {
@@ -238,7 +512,6 @@ async function handleProxy(request) {
                         })
                     });
                 }
-                // Raw MPEG-TS bytes on an .m3u8 URL: stream firstChunk + remaining bytes live!
                 const passthrough = new ReadableStream({
                     start(ctrl) {
                         if (firstChunk.byteLength > 0) ctrl.enqueue(firstChunk);
@@ -305,7 +578,6 @@ async function handleProxy(request) {
                 headers: outHeaders
             });
         } catch (err) {
-            clearTimeout(timer);
             lastErr = err;
         }
     }
@@ -338,8 +610,8 @@ async function handleStaticAsset(request, env) {
         }
     }
 
-    const upstreamUrl = STATIC_ORIGIN + pathname;
     const isMediaAsset = pathname.startsWith('/assets/');
+    const upstreamUrl = STATIC_ORIGIN + pathname + (isMediaAsset ? '' : '?v=1.0.4');
     const upstreamResp = await fetch(upstreamUrl, {
         headers: { 'User-Agent': 'GallazosTV-VIDAA-Edge/1.0' },
         cf: {
@@ -374,7 +646,8 @@ export default {
             return new Response(JSON.stringify({
                 ok: true,
                 app: 'GallazosTV-VIDAA',
-                version: '1.0.1',
+                version: '1.0.4',
+                sockets: true,
                 reference: 'Android TV v1.7.16 (1048f80)'
             }), {
                 status: 200,

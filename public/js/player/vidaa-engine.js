@@ -454,32 +454,45 @@
                             attempts.push({ url: opts.rawFallbackUrl, kind: 'PROGRESSIVE_TS', useProxy: false, useAltUa: false, statusLabel: 'Probando señal directa…', delayMs: 300 });
                         }
                     } else {
-                        // On https://, try direct HTTPS first, then proxy fallback
-                        if (opts.hlsFallbackUrl) {
-                            if (canDirectHttps) {
-                                attempts.push({ url: opts.hlsFallbackUrl, kind: 'HLS', useProxy: false, useAltUa: false, statusLabel: 'Cargando señal HLS…', delayMs: 0 });
-                                attempts.push({ url: opts.hlsFallbackUrl, kind: 'NATIVE_VIDEO', useProxy: false, useAltUa: false, statusLabel: 'Probando HLS nativo…', delayMs: 150 });
-                            }
-                            if (proxyAvail) {
-                                attempts.push({ url: opts.hlsFallbackUrl, kind: 'HLS', useProxy: true, useAltUa: false, statusLabel: 'Probando HLS vía proxy…', delayMs: 200 });
-                            }
-                        }
-                        if (canDirectHttps) {
-                            attempts.push({ url: url, kind: 'PROGRESSIVE_TS', useProxy: false, useAltUa: false, statusLabel: 'Probando flujo MPEG-TS…', delayMs: 200 });
+                        // On https:// (Cloudflare Edge with cloudflare:sockets raw-IP support),
+                        // use same-origin /__proxy__ FIRST so 302 -> http://<IP>:25461 redirects work cleanly over HTTPS!
+                        if (opts.hlsFallbackUrl && proxyAvail) {
+                            attempts.push({ url: opts.hlsFallbackUrl, kind: 'HLS', useProxy: true, useAltUa: false, statusLabel: 'Cargando señal HLS…', delayMs: 0 });
                         }
                         if (proxyAvail) {
-                            attempts.push({ url: url, kind: 'PROGRESSIVE_TS', useProxy: true, useAltUa: false, statusLabel: 'Probando TS vía proxy…', delayMs: 250 });
+                            attempts.push({ url: url, kind: 'PROGRESSIVE_TS', useProxy: true, useAltUa: false, statusLabel: 'Probando flujo MPEG-TS…', delayMs: 250 });
+                        }
+                        if (opts.hlsFallbackUrl && proxyAvail) {
+                            attempts.push({ url: opts.hlsFallbackUrl, kind: 'HLS', useProxy: true, useAltUa: true, statusLabel: 'Reintentando señal HLS…', delayMs: 650 });
+                        }
+                        if (proxyAvail) {
+                            attempts.push({ url: url, kind: 'PROGRESSIVE_TS', useProxy: true, useAltUa: true, statusLabel: 'Reintentando señal TS…', delayMs: 650 });
+                        }
+                        if (opts.rawFallbackUrl && proxyAvail) {
+                            attempts.push({ url: opts.rawFallbackUrl, kind: 'PROGRESSIVE_TS', useProxy: true, useAltUa: true, statusLabel: 'Probando señal directa…', delayMs: 300 });
+                        }
+                        if (opts.hlsFallbackUrl && proxyAvail) {
+                            attempts.push({ url: opts.hlsFallbackUrl, kind: 'PROGRESSIVE_TS', useProxy: true, useAltUa: true, rawTs: true, statusLabel: 'Forzando formato TS…', delayMs: 300 });
                         }
                     }
                 } else {
                     // VOD (Movies & Series):
-                    // On http:// pages, direct <video src> plays 100% directly (follows 302 -> http://<IP>:25461 with ZERO CORS & ZERO Mixed Content!)
-                    if (canDirectHttps) {
-                        attempts.push({ url: url, kind: 'NATIVE_VIDEO', useProxy: false, useAltUa: false, statusLabel: 'Cargando video…', delayMs: 0 });
-                    }
-                    if (proxyAvail) {
-                        attempts.push({ url: url, kind: 'NATIVE_VIDEO', useProxy: true, useAltUa: false, statusLabel: 'Conectando señal VOD…', delayMs: 150 });
-                        attempts.push({ url: url, kind: 'NATIVE_VIDEO', useProxy: true, useAltUa: true, statusLabel: 'Reintentando video…', delayMs: 300 });
+                    // On https://, go through /__proxy__ first (handles 302 -> http://<IP>:25461 + Range 206 seeking + VLC UA),
+                    // with direct HTTPS fallback; on http://, try direct first.
+                    if (isHttpsPage() && proxyAvail) {
+                        attempts.push({ url: url, kind: 'NATIVE_VIDEO', useProxy: true, useAltUa: false, statusLabel: 'Cargando video…', delayMs: 0 });
+                        attempts.push({ url: url, kind: 'NATIVE_VIDEO', useProxy: true, useAltUa: true, statusLabel: 'Reintentando video…', delayMs: 250 });
+                        if (canDirectHttps) {
+                            attempts.push({ url: url, kind: 'NATIVE_VIDEO', useProxy: false, useAltUa: false, statusLabel: 'Probando enlace directo…', delayMs: 200 });
+                        }
+                    } else {
+                        if (canDirectHttps) {
+                            attempts.push({ url: url, kind: 'NATIVE_VIDEO', useProxy: false, useAltUa: false, statusLabel: 'Cargando video…', delayMs: 0 });
+                        }
+                        if (proxyAvail) {
+                            attempts.push({ url: url, kind: 'NATIVE_VIDEO', useProxy: true, useAltUa: false, statusLabel: 'Conectando señal VOD…', delayMs: 150 });
+                            attempts.push({ url: url, kind: 'NATIVE_VIDEO', useProxy: true, useAltUa: true, statusLabel: 'Reintentando video…', delayMs: 300 });
+                        }
                     }
                 }
 
