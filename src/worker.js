@@ -796,7 +796,7 @@ async function handleStaticAsset(request, env) {
     }
 
     const isMediaAsset = pathname.startsWith('/assets/');
-    const cacheBust = isMediaAsset ? '' : '?v=1.0.5';
+    const cacheBust = isMediaAsset ? '' : '?v=1.0.5b';
     let upstreamResp = null;
     for (let i = 0; i < STATIC_ORIGINS.length; i++) {
         const candidateUrl = STATIC_ORIGINS[i] + pathname + cacheBust;
