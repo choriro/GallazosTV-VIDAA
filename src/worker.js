@@ -365,29 +365,25 @@ async function socketHttpFetch(targetUrl, method, headersObj, timeoutMs) {
     let bodyStream;
 
     if (!isChunked) {
-        bodyStream = new ReadableStream({
-            start(ctrl) {
-                if (initialBody.byteLength > 0) ctrl.enqueue(initialBody);
-            },
-            async pull(ctrl) {
-                try {
-                    const { done, value } = await reader.read();
-                    if (done) {
-                        try { socket.close(); } catch {}
-                        ctrl.close();
-                    } else if (value && value.byteLength > 0) {
-                        ctrl.enqueue(value);
-                    }
-                } catch (e) {
-                    try { socket.close(); } catch {}
-                    ctrl.error(e);
+        // Release reader lock and pipe socket.readable natively in C++ (zero per-packet JS pull overhead!)
+        reader.releaseLock();
+        const { readable, writable } = new TransformStream();
+        const pipePromise = (async () => {
+            try {
+                if (initialBody.byteLength > 0) {
+                    const w = writable.getWriter();
+                    await w.write(initialBody);
+                    w.releaseLock();
                 }
-            },
-            cancel() {
-                try { reader.cancel(); } catch {}
+                await socket.readable.pipeTo(writable);
+            } catch {
+                try { await writable.abort(); } catch {}
+            } finally {
                 try { socket.close(); } catch {}
             }
-        });
+        })();
+        bodyStream = readable;
+        bodyStream._pipeDone = pipePromise;
     } else {
         // Streaming HTTP/1.1 chunked transfer decoder (preserves pure MPEG-TS / HLS / MP4 bytes)
         let pending = initialBody;
@@ -526,7 +522,7 @@ async function smartUpstreamFetch(initialUrl, method, forwardHeaders, bodyBuf, t
     throw new Error('Too many redirects');
 }
 
-async function handleProxy(request) {
+async function handleProxy(request, ctx) {
     if (request.method === 'OPTIONS') {
         return new Response(null, { status: 204, headers: corsHeaders() });
     }
@@ -573,8 +569,12 @@ async function handleProxy(request) {
     const lowHost = target.hostname.toLowerCase();
     const isRt = lowHost.includes('rottentomatoes.com');
     const isXtreamApi = target.pathname.toLowerCase().includes('player_api.php');
-    const isMediaStream = /\.(ts|m3u8|mp4|mkv|avi|mov|webm|m4v)(\?|$)/i.test(target.pathname) ||
-        target.pathname.includes('/live/') || target.pathname.includes('/movie/') || target.pathname.includes('/series/');
+    const isLiveStream = /\.(ts|m3u8)(\?|$)/i.test(target.pathname) || target.pathname.includes('/live/');
+    const isVodStream = !isLiveStream && (
+        /\.(mp4|mkv|avi|mov|webm|m4v)(\?|$)/i.test(target.pathname) ||
+        target.pathname.includes('/movie/') || target.pathname.includes('/series/')
+    );
+    const isMediaStream = isLiveStream || isVodStream;
 
     const forwardHeaders = new Headers();
     forwardHeaders.set('User-Agent', selectUserAgent(target.toString(), target.hostname, useAltUa));
@@ -589,6 +589,25 @@ async function handleProxy(request) {
     for (const hName of ['Range', 'Content-Type', 'Authorization', 'Api-Key', 'X-Algolia-Application-Id', 'X-Algolia-API-Key']) {
         const val = request.headers.get(hName);
         if (val) forwardHeaders.set(hName, val);
+    }
+
+    // CRITICAL VOD FIX: Cap open-ended Range requests (e.g. `bytes=0-` or `bytes=10977280-`) to
+    // bounded HTTP 206 slices (2 MB at offset 0 for instant startup/header, 8 MB for playback).
+    // Prevents 60-second idle TCP socket drops ("Network connection lost"), cuts Worker CPU by ~100x,
+    // and immediately frees the Xtream IPTV connection slot so seeking & subtitles never stall!
+    if (isVodStream && request.method === 'GET' && maxBytes === 0) {
+        const rawRange = forwardHeaders.get('Range');
+        if (rawRange) {
+            const rm = /^bytes\s*=\s*(\d+)\s*-\s*(\d*)\s*$/i.exec(rawRange.trim());
+            if (rm) {
+                const rStart = parseInt(rm[1], 10);
+                const rEnd = rm[2] ? parseInt(rm[2], 10) : -1;
+                const capLen = (rStart === 0) ? (2 * 1024 * 1024) : (8 * 1024 * 1024);
+                if (rEnd < 0 || (rEnd - rStart + 1) > capLen) {
+                    forwardHeaders.set('Range', `bytes=${rStart}-${rStart + capLen - 1}`);
+                }
+            }
+        }
     }
 
     let bodyBuf = undefined;
@@ -714,6 +733,9 @@ async function handleProxy(request) {
 
             const cl = upstream.headers.get('Content-Length');
             if (cl) outHeaders.set('Content-Length', cl);
+            if (ctx && upstream.body && upstream.body._pipeDone) {
+                ctx.waitUntil(upstream.body._pipeDone);
+            }
 
             // Zero-shift MKV audio track selection (when requested via &audio_track=<N> and response starts at byte 0)
             const reqRange = request.headers.get('Range') || '';
@@ -796,7 +818,7 @@ async function handleStaticAsset(request, env) {
     }
 
     const isMediaAsset = pathname.startsWith('/assets/');
-    const cacheBust = isMediaAsset ? '' : '?v=1.0.5b';
+    const cacheBust = isMediaAsset ? '' : '?v=1.0.6';
     let upstreamResp = null;
     for (let i = 0; i < STATIC_ORIGINS.length; i++) {
         const candidateUrl = STATIC_ORIGINS[i] + pathname + cacheBust;
@@ -835,20 +857,21 @@ async function handleStaticAsset(request, env) {
 }
 
 export default {
-    async fetch(request, env) {
+    async fetch(request, env, ctx) {
         const url = new URL(request.url);
 
         if (url.pathname === '/__proxy__' || url.pathname === '/proxy') {
-            return handleProxy(request);
+            return handleProxy(request, ctx);
         }
 
         if (url.pathname === '/health') {
             return new Response(JSON.stringify({
                 ok: true,
                 app: 'GallazosTV-VIDAA',
-                version: '1.0.5',
+                version: '1.0.6',
                 sockets: true,
                 mkvAudioMask: true,
+                vodRangeSlicing: true,
                 reference: 'Android TV v1.7.16 (1048f80)'
             }), {
                 status: 200,

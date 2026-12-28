@@ -31,6 +31,8 @@
         var videoEl = null;
         var callbacks = {};
         var isLive = false;
+        var wantPlaying = false;
+        var stallRecoveryTimer = null;
         var currentUrl = '';
         var attempts = [];
         var attemptIdx = 0;
@@ -300,6 +302,10 @@
                 clearTimeout(attemptRetryTimer);
                 attemptRetryTimer = null;
             }
+            if (stallRecoveryTimer) {
+                clearTimeout(stallRecoveryTimer);
+                stallRecoveryTimer = null;
+            }
         }
 
         function stopInternal(hideVideo, keepSubtitleExtractor) {
@@ -313,6 +319,8 @@
             if (v) {
                 v.onloadedmetadata = null;
                 v.oncanplay = null;
+                v.onseeked = null;
+                v.onstalled = null;
                 v.onplaying = null;
                 v.onwaiting = null;
                 v.ontimeupdate = null;
@@ -380,7 +388,31 @@
             };
             v.oncanplay = function () {
                 if (sid !== openSessionId) return;
+                if (stallRecoveryTimer) { clearTimeout(stallRecoveryTimer); stallRecoveryTimer = null; }
+                if (wantPlaying && v.paused && !v.ended) {
+                    safePlay(v);
+                }
                 refreshTracks();
+            };
+            v.onseeked = function () {
+                if (sid !== openSessionId) return;
+                if (stallRecoveryTimer) { clearTimeout(stallRecoveryTimer); stallRecoveryTimer = null; }
+                if (wantPlaying && v.paused && !v.ended) {
+                    safePlay(v);
+                }
+            };
+            v.onstalled = function () {
+                if (sid !== openSessionId || isLive || !wantPlaying) return;
+                if (stallRecoveryTimer) return;
+                stallRecoveryTimer = setTimeout(function () {
+                    stallRecoveryTimer = null;
+                    if (sid !== openSessionId || !wantPlaying || v.ended) return;
+                    try {
+                        var t = v.currentTime || 0;
+                        v.currentTime = t + 0.02;
+                        safePlay(v);
+                    } catch (e) {}
+                }, 5500);
             };
             v.onplaying = function () {
                 if (sid !== openSessionId) return;
@@ -392,12 +424,29 @@
             v.onwaiting = function () {
                 if (sid !== openSessionId) return;
                 if (callbacks.onBuffering) callbacks.onBuffering(true);
+                if (!isLive && wantPlaying && !stallRecoveryTimer) {
+                    stallRecoveryTimer = setTimeout(function () {
+                        stallRecoveryTimer = null;
+                        if (sid !== openSessionId || !wantPlaying || v.ended) return;
+                        if (v.readyState < 3) {
+                            try {
+                                var t = v.currentTime || 0;
+                                v.currentTime = t + 0.02;
+                                safePlay(v);
+                            } catch (e) {}
+                        }
+                    }, 7500);
+                }
             };
             v.ontimeupdate = function () {
                 if (sid !== openSessionId) return;
+                if (stallRecoveryTimer && v.readyState >= 3) {
+                    clearTimeout(stallRecoveryTimer);
+                    stallRecoveryTimer = null;
+                }
                 var posMs = (v.currentTime || 0) * 1000;
                 var durMs = (v.duration && isFinite(v.duration)) ? v.duration * 1000 : 0;
-                if (mkvSubExtractor && mkvSubExtractor.isActive()) {
+                if (mkvSubExtractor && mkvSubExtractor.isActive() && v.readyState >= 3) {
                     mkvSubExtractor.onTimeUpdate(posMs, durMs);
                 }
                 if (callbacks.onTimeUpdate) callbacks.onTimeUpdate(posMs);
@@ -518,6 +567,7 @@
                 var sid = ++openSessionId;
                 opts = opts || {};
                 isLive = !!opts.isLive;
+                wantPlaying = true;
                 currentUrl = url;
                 externalCues = [];
                 currentAudioIdx = -1;
@@ -629,6 +679,7 @@
             },
 
             play: function () {
+                wantPlaying = true;
                 var v = ensureVideoEl();
                 if (v) {
                     try {
@@ -640,6 +691,7 @@
 
             pause: function () {
                 if (isLive) return;
+                wantPlaying = false;
                 var v = ensureVideoEl();
                 if (v) {
                     try { v.pause(); } catch (e) {}
@@ -655,11 +707,18 @@
                 var v = ensureVideoEl();
                 if (v) {
                     try { v.currentTime = targetMs / 1000; } catch (e) {}
+                    if (wantPlaying && v.paused && !v.ended) {
+                        try {
+                            var pr = v.play();
+                            if (pr && pr.catch) pr.catch(function () {});
+                        } catch (e2) {}
+                    }
                 }
             },
 
             stop: function () {
                 openSessionId++;
+                wantPlaying = false;
                 selectedMkvAudioTrackNum = 0;
                 stopInternal(true, false);
             },

@@ -531,10 +531,10 @@
                 scanByteOffset = step.nextOffset;
                 needSyncNext = !!step.stillNeedSync;
 
-                // Keep pumping gently if we still haven't reached 20s ahead of playback
+                // Keep pumping gently if we still haven't reached buffer target ahead of playback
                 if (active && sid === sessionId && bufferedUntilMs < lastPosMs + BUFFER_AHEAD_MS &&
                     (!mkvMeta || !mkvMeta.totalSize || scanByteOffset < mkvMeta.totalSize)) {
-                    setTimeout(function () { pumpNextChunk(sid); }, 80);
+                    setTimeout(function () { pumpNextChunk(sid); }, 400);
                 }
             });
         }
