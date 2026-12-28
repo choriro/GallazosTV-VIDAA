@@ -366,7 +366,13 @@ async function smartUpstreamFetch(initialUrl, method, forwardHeaders, bodyBuf, t
                 };
             } catch (err) {
                 clearTimeout(timer);
-                throw err;
+                if (u.port && u.port !== '80' && u.port !== '443' && (method === 'GET' || method === 'HEAD')) {
+                    const hObj = {};
+                    forwardHeaders.forEach((v, k) => { hObj[k] = v; });
+                    resp = await socketHttpFetch(currentUrl, method, hObj, timeoutMs);
+                } else {
+                    throw err;
+                }
             }
         }
 
@@ -611,12 +617,16 @@ async function handleStaticAsset(request, env) {
     }
 
     const isMediaAsset = pathname.startsWith('/assets/');
-    const upstreamUrl = STATIC_ORIGIN + pathname + (isMediaAsset ? '' : '?v=1.0.4');
+    const upstreamUrl = STATIC_ORIGIN + pathname + (isMediaAsset ? '' : '?v=1.0.4b');
     const upstreamResp = await fetch(upstreamUrl, {
         headers: { 'User-Agent': 'GallazosTV-VIDAA-Edge/1.0' },
         cf: {
             cacheEverything: true,
-            cacheTtl: isMediaAsset ? 86400 : 120
+            cacheTtlByStatus: {
+                '200-299': isMediaAsset ? 86400 : 120,
+                '404': 0,
+                '500-599': 0
+            }
         }
     });
 
