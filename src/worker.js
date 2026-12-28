@@ -859,7 +859,7 @@ async function handleStaticAsset(request, env) {
     }
 
     const isMediaAsset = pathname.startsWith('/assets/');
-    const cacheBust = isMediaAsset ? '' : '?v=1.0.9';
+    const cacheBust = isMediaAsset ? '' : '?v=1.1.0';
     let upstreamResp = null;
     for (let i = 0; i < STATIC_ORIGINS.length; i++) {
         const candidateUrl = STATIC_ORIGINS[i] + pathname + cacheBust;
@@ -909,10 +909,11 @@ export default {
             return new Response(JSON.stringify({
                 ok: true,
                 app: 'GallazosTV-VIDAA',
-                version: '1.0.9',
+                version: '1.1.0',
                 sockets: true,
                 mkvAudioReorder: true,
                 vodRangeSlicing: true,
+                webDesktopMode: true,
                 reference: 'Android TV v1.7.16 (1048f80)'
             }), {
                 status: 200,

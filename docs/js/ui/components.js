@@ -162,7 +162,10 @@
         renderFooter: function (container) {
             if (container._footerBuilt) return;
             container.innerHTML = '';
-            ['▲▼ Navegar', '◀▶ Explorar', 'OK Seleccionar', 'BACK Regresar'].forEach(function (hint) {
+            var hints = G.isWebDesktop
+                ? ['Clic / ▲▼◀▶ Navegar', 'Espacio Pausar', 'F Pantalla completa', 'P PiP', 'ESC Regresar']
+                : ['▲▼ Navegar', '◀▶ Explorar', 'OK Seleccionar', 'BACK Regresar'];
+            hints.forEach(function (hint) {
                 container.appendChild(el('div', 'footer-hint', hint));
             });
             container._footerBuilt = true;
@@ -275,11 +278,12 @@
             }
             var row = el('div', 'tv-safe-field-row focusable' + (compact ? ' compact' : ''));
 
+            var isDesktop = !!G.isWebDesktop;
             var inp = el('input');
             inp.type = isPassword ? 'password' : 'text';
             inp.value = value || '';
             inp.placeholder = placeholder || '';
-            inp.readOnly = true;
+            inp.readOnly = !isDesktop;
             inp.style.flex = '1';
             inp.style.background = 'transparent';
             inp.style.border = 'none';
@@ -287,24 +291,37 @@
             inp.style.color = '#FFFFFF';
             inp.style.fontSize = compact ? '13px' : '15px';
             inp.style.width = '100%';
-            inp.style.pointerEvents = 'none';
+            inp.style.pointerEvents = isDesktop ? 'auto' : 'none';
             row.appendChild(inp);
 
-            var hint = el('div', '', 'OK · EDITAR');
+            var hint = el('div', '', isDesktop ? '' : 'OK · EDITAR');
             hint.style.color = '#6E7F9D';
             hint.style.fontSize = '10px';
             hint.style.fontWeight = '700';
             hint.style.marginLeft = '10px';
             hint.style.flexShrink = '0';
-            row.appendChild(hint);
+            if (!isDesktop) row.appendChild(hint);
 
             function finishEdit(commit) {
-                inp.readOnly = true;
-                inp.style.pointerEvents = 'none';
-                inp.blur();
+                if (!isDesktop) {
+                    inp.readOnly = true;
+                    inp.style.pointerEvents = 'none';
+                    inp.blur();
+                    hint.textContent = 'OK · EDITAR';
+                } else {
+                    inp.blur();
+                }
                 row.style.borderColor = '';
-                hint.textContent = 'OK · EDITAR';
                 if (commit && onCommit) onCommit(inp.value);
+            }
+
+            if (isDesktop) {
+                inp.onfocus = function () {
+                    row.style.borderColor = '#7DD6A5';
+                };
+                inp.onchange = function () {
+                    if (onCommit) onCommit(inp.value);
+                };
             }
 
             inp.onkeydown = function (ev) {
@@ -329,6 +346,11 @@
             };
 
             row.onclick = function () {
+                if (isDesktop) {
+                    row.style.borderColor = '#7DD6A5';
+                    inp.focus();
+                    return;
+                }
                 if (inp.readOnly) {
                     inp.readOnly = false;
                     inp.style.pointerEvents = 'auto';

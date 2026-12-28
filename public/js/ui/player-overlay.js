@@ -4,6 +4,9 @@
     var G = global.Gallazos;
     var lastStructuralSig = '';
     var lastFocusedBtnKey = 'player:play';
+    var mouseScrubbing = false;
+    var mouseHoveringSeek = false;
+    var backdropClickTimer = null;
 
     function updatePlayerOverlayProgress(appState, navController, playerController) {
         var isFullscreen = navController.playerActive && navController.playbackMode !== G.PlaybackMode.LIVE_PREVIEW;
@@ -18,6 +21,8 @@
 
         var stEl = document.getElementById('player-status-text');
         if (stEl) stEl.textContent = playerController.state.statusText || '';
+
+        if (mouseScrubbing) return;
 
         var pos = playerController.state.currentPositionMs || 0;
         var dur = playerController.state.durationMs || 0;
@@ -43,7 +48,7 @@
         }
         var originEl = document.getElementById('player-seek-origin');
         var bubbleEl = document.getElementById('player-seek-bubble');
-        if (bubbleEl) {
+        if (bubbleEl && !mouseHoveringSeek) {
             if (isScrubbing && dur > 0) {
                 var originMs = playerController.state.scrubOriginMs || 0;
                 var originPct = Math.max(0, Math.min(100, (originMs / dur) * 100));
@@ -91,6 +96,8 @@
         var isFav = appState.isCurrentPlaybackFavorite();
         var audioSig = (playerController.state.audioTracks || []).map(function (t) { return (t.isSelected ? '*' : '') + t.trackIndex + ':' + t.label; }).join(',');
         var subSig = (playerController.state.subtitleTracks || []).map(function (t) { return (t.isSelected ? '*' : '') + t.trackIndex + ':' + t.label; }).join(',');
+        var isPipActive = !!(G.isPictureInPictureActive && G.isPictureInPictureActive());
+        var isBrowserFs = !!(G.isBrowserFullscreen && G.isBrowserFullscreen());
         var sig = [
             isFullscreen ? '1' : '0',
             navController.playbackMode,
@@ -105,20 +112,54 @@
             appState.state.onlineSubStatus || '',
             (appState.state.onlineSubResults || []).length,
             appState.state.nextEpisodeTitle || '',
-            playerController.state.errorText || ''
+            playerController.state.errorText || '',
+            isPipActive ? '1' : '0',
+            isBrowserFs ? '1' : '0'
         ].join('|');
 
         if (!force && sig === lastStructuralSig) {
             return;
         }
         lastStructuralSig = sig;
+        mouseScrubbing = false;
+        mouseHoveringSeek = false;
 
         container.innerHTML = '';
-        container.className = isFullscreen ? 'active' : '';
-        if (!isFullscreen) return;
+        container.onclick = null;
+        container.ondblclick = null;
+        if (!isFullscreen) {
+            container.className = '';
+            return;
+        }
 
         var overlayState = navController.playerOverlay;
-        if (overlayState === G.PlayerOverlayState.None && !playerController.state.errorText) return;
+        if (overlayState === G.PlayerOverlayState.None && !playerController.state.errorText) {
+            container.className = '';
+            return;
+        }
+        container.className = 'active';
+
+        if (G.isWebDesktop) {
+            container.onclick = function (ev) {
+                if (ev.target !== container) return;
+                if (overlayState !== G.PlayerOverlayState.ControlsVisible && overlayState !== G.PlayerOverlayState.None) {
+                    navController.setPlayerOverlay(G.PlayerOverlayState.ControlsVisible);
+                    return;
+                }
+                if (navController.playbackMode === G.PlaybackMode.VOD_FULLSCREEN) {
+                    if (backdropClickTimer) { clearTimeout(backdropClickTimer); backdropClickTimer = null; }
+                    backdropClickTimer = setTimeout(function () {
+                        backdropClickTimer = null;
+                        playerController.togglePlayPause();
+                    }, 220);
+                }
+            };
+            container.ondblclick = function (ev) {
+                if (ev.target !== container) return;
+                if (backdropClickTimer) { clearTimeout(backdropClickTimer); backdropClickTimer = null; }
+                if (G.toggleBrowserFullscreen) G.toggleBrowserFullscreen();
+            };
+        }
 
         if (playerController.state.errorText) {
             var errBanner = el('div');
@@ -267,6 +308,86 @@
                 seekRow.onclick = function () {
                     if (playerController.commitScrubNow) playerController.commitScrubNow();
                 };
+
+                if (G.isWebDesktop) {
+                    (function (wrapNode, fillNode, thumbNode, bubbleNode, bTimeNode, bDeltaNode, bRemNode, originNode, rowNode, posNode) {
+                        function calcFromClientX(clientX) {
+                            var rect = wrapNode.getBoundingClientRect();
+                            var curDur = playerController.state.durationMs || dur || 0;
+                            if (!rect || rect.width <= 0 || curDur <= 0) return null;
+                            var frac = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+                            return { pct: frac * 100, targetMs: Math.round(frac * curDur), durMs: curDur };
+                        }
+                        function paintPreview(info, originMs, moveBar) {
+                            if (!info) return;
+                            var clampedPct = Math.max(8, Math.min(92, info.pct));
+                            bubbleNode.style.left = clampedPct + '%';
+                            bubbleNode.style.display = 'block';
+                            var deltaMs = info.targetMs - originMs;
+                            var deltaSign = deltaMs >= 0 ? '+' : '-';
+                            bTimeNode.textContent = G.TimeAndEpgUtils.formatPlaybackTime(info.targetMs);
+                            bDeltaNode.textContent = deltaSign + G.TimeAndEpgUtils.formatPlaybackTime(Math.abs(deltaMs));
+                            bDeltaNode.style.color = deltaMs >= 0 ? '#F3C96C' : '#8FC1FF';
+                            bRemNode.textContent = 'Faltan ' + G.TimeAndEpgUtils.formatPlaybackTime(Math.max(0, info.durMs - info.targetMs));
+                            if (moveBar) {
+                                fillNode.style.width = info.pct + '%';
+                                thumbNode.style.left = info.pct + '%';
+                                posNode.textContent = G.TimeAndEpgUtils.formatPlaybackTime(info.targetMs);
+                            }
+                        }
+                        wrapNode.addEventListener('mousemove', function (ev) {
+                            if (mouseScrubbing) return;
+                            mouseHoveringSeek = true;
+                            var info = calcFromClientX(ev.clientX);
+                            paintPreview(info, playerController.state.currentPositionMs || 0, false);
+                        });
+                        wrapNode.addEventListener('mouseleave', function () {
+                            mouseHoveringSeek = false;
+                            if (!mouseScrubbing && !playerController.state.isScrubbing) {
+                                bubbleNode.style.display = 'none';
+                            }
+                        });
+                        wrapNode.addEventListener('mousedown', function (ev) {
+                            if (ev.button !== 0) return;
+                            ev.preventDefault();
+                            ev.stopPropagation();
+                            var dragOriginMs = playerController.state.currentPositionMs || 0;
+                            var info = calcFromClientX(ev.clientX);
+                            if (!info) return;
+                            mouseScrubbing = true;
+                            rowNode.classList.add('scrubbing');
+                            var originPct = info.durMs > 0 ? Math.max(0, Math.min(100, (dragOriginMs / info.durMs) * 100)) : 0;
+                            originNode.style.left = originPct + '%';
+                            originNode.style.display = 'block';
+                            paintPreview(info, dragOriginMs, true);
+                            var lastInfo = info;
+
+                            function onWinMove(mev) {
+                                if (!mouseScrubbing) return;
+                                var mi = calcFromClientX(mev.clientX);
+                                if (mi) {
+                                    lastInfo = mi;
+                                    paintPreview(mi, dragOriginMs, true);
+                                }
+                            }
+                            function onWinUp() {
+                                window.removeEventListener('mousemove', onWinMove);
+                                window.removeEventListener('mouseup', onWinUp);
+                                mouseScrubbing = false;
+                                mouseHoveringSeek = false;
+                                rowNode.classList.remove('scrubbing');
+                                bubbleNode.style.display = 'none';
+                                originNode.style.display = 'none';
+                                if (lastInfo) {
+                                    playerController.seekTo(lastInfo.targetMs);
+                                }
+                            }
+                            window.addEventListener('mousemove', onWinMove);
+                            window.addEventListener('mouseup', onWinUp);
+                        });
+                    })(trackWrap, fill, thumb, bubble, bTime, bDelta, bRem, originTick, seekRow, posSpan);
+                }
+
                 bar.appendChild(seekRow);
             }
 
@@ -342,7 +463,20 @@
             if (appState.hasNextEpisode()) {
                 addPill('player:next', '⏭ SIGUIENTE', function () { appState.playNextEpisodeNow(); });
             }
+            if (G.isWebDesktop && G.canUsePictureInPicture && G.canUsePictureInPicture()) {
+                addPill('player:pip', isPipActive ? '⧉ SALIR PiP' : '⧉ PiP', function () {
+                    if (G.togglePictureInPicture) G.togglePictureInPicture();
+                });
+            }
+            if (G.isWebDesktop && G.canUseBrowserFullscreen && G.canUseBrowserFullscreen()) {
+                addPill('player:fs', isBrowserFs ? '⛶ VENTANA' : '⛶ PANTALLA', function () {
+                    if (G.toggleBrowserFullscreen) G.toggleBrowserFullscreen();
+                });
+            }
             addPill('player:back', 'VOLVER', function () {
+                if (G.isBrowserFullscreen && G.isBrowserFullscreen() && G.toggleBrowserFullscreen) {
+                    G.toggleBrowserFullscreen();
+                }
                 navController.exitFullscreenPlayer(null, function () {
                     appState.saveCurrentVodProgress();
                     playerController.stop();

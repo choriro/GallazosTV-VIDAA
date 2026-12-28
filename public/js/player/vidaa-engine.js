@@ -108,7 +108,9 @@
             if (videoEl) {
                 try {
                     videoEl.volume = 1.0;
-                    videoEl.muted = false;
+                    if (!global.Gallazos || !global.Gallazos.isWebDesktop) {
+                        videoEl.muted = false;
+                    }
                 } catch (e) {}
             }
             return videoEl;

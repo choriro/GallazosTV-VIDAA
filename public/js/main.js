@@ -2,8 +2,71 @@
     'use strict';
 
     var G = global.Gallazos;
-    G.APP_VERSION = '1.0.9';
+    G.APP_VERSION = '1.1.0';
     var LAST_ERROR_KEY = 'gallazos_last_error_v1';
+
+    // Detect Hisense VIDAA / Smart TV vs Desktop Web Browser (Option A hybrid Web Player)
+    var uaStr = (typeof navigator !== 'undefined' && navigator.userAgent) ? navigator.userAgent : '';
+    G.isVidaaTv = (typeof global.Hisense_GetDeviceID === 'function') ||
+        (typeof global.Hisense_EnableKeyEvent === 'function') ||
+        /VIDAA|Hisense|SmartTV|SMART-TV|Tizen|Web0S|WebOS|NetCast/i.test(uaStr);
+    G.isWebDesktop = !G.isVidaaTv;
+
+    G.canUseBrowserFullscreen = function () {
+        if (!G.isWebDesktop || typeof document === 'undefined') return false;
+        var root = document.documentElement;
+        return !!(document.fullscreenEnabled || document.webkitFullscreenEnabled ||
+            (root && (root.requestFullscreen || root.webkitRequestFullscreen)));
+    };
+    G.isBrowserFullscreen = function () {
+        if (typeof document === 'undefined') return false;
+        return !!(document.fullscreenElement || document.webkitFullscreenElement);
+    };
+    G.toggleBrowserFullscreen = function () {
+        if (typeof document === 'undefined') return;
+        try {
+            if (G.isBrowserFullscreen()) {
+                var ex = document.exitFullscreen || document.webkitExitFullscreen;
+                if (ex) {
+                    var pr = ex.call(document);
+                    if (pr && pr.catch) pr.catch(function () {});
+                }
+            } else {
+                var root = document.documentElement;
+                var req = root && (root.requestFullscreen || root.webkitRequestFullscreen);
+                if (req) {
+                    var pr2 = req.call(root);
+                    if (pr2 && pr2.catch) pr2.catch(function () {});
+                }
+            }
+        } catch (e) {}
+    };
+    G.canUsePictureInPicture = function () {
+        if (!G.isWebDesktop || typeof document === 'undefined') return false;
+        var v = document.getElementById('html5-fallback-video');
+        return !!(document.pictureInPictureEnabled || (v && typeof v.webkitSetPresentationMode === 'function'));
+    };
+    G.isPictureInPictureActive = function () {
+        if (typeof document === 'undefined') return false;
+        var v = document.getElementById('html5-fallback-video');
+        if (document.pictureInPictureElement) return true;
+        if (v && v.webkitPresentationMode === 'picture-in-picture') return true;
+        return false;
+    };
+    G.togglePictureInPicture = function () {
+        if (typeof document === 'undefined') return;
+        var v = document.getElementById('html5-fallback-video');
+        if (!v) return;
+        try {
+            if (document.pictureInPictureElement) {
+                document.exitPictureInPicture().catch(function () {});
+            } else if (typeof v.requestPictureInPicture === 'function') {
+                v.requestPictureInPicture().catch(function () {});
+            } else if (typeof v.webkitSetPresentationMode === 'function') {
+                v.webkitSetPresentationMode(v.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture');
+            }
+        } catch (e) {}
+    };
 
     // Real viewport lazy-image hydrator for Tizen 3.0–5.5 (Chromium M47–M76 ignores <img loading="lazy">)
     // Pass 1 hydrates ALL strictly on-screen images immediately (zero cap so visible cards never lag behind buffer);
@@ -79,6 +142,9 @@
 
     function bootstrap() {
         G.FocusManager.registerVidaaKeys();
+        if (G.isWebDesktop && document.body) {
+            document.body.classList.add('web-desktop-mode');
+        }
 
         var navController = G.createNavController();
         var playerController = G.createPlayerController();
@@ -284,10 +350,26 @@
         }
 
         function syncDisplayRect() {
-            if (!navController.playerActive) return;
+            var vEl = document.getElementById('html5-fallback-video');
+            if (!navController.playerActive) {
+                if (vEl) {
+                    vEl.classList.remove('cursor-hidden');
+                    vEl.classList.remove('live-preview-clickable');
+                }
+                return;
+            }
             if (navController.playbackMode !== G.PlaybackMode.LIVE_PREVIEW) {
                 playerController.setDisplayRect(0, 0, window.innerWidth || 1920, window.innerHeight || 1080);
+                if (vEl && G.isWebDesktop) {
+                    vEl.classList.remove('live-preview-clickable');
+                    if (navController.playerOverlay === G.PlayerOverlayState.None) vEl.classList.add('cursor-hidden');
+                    else vEl.classList.remove('cursor-hidden');
+                }
             } else {
+                if (vEl && G.isWebDesktop) {
+                    vEl.classList.remove('cursor-hidden');
+                    vEl.classList.add('live-preview-clickable');
+                }
                 var box = document.getElementById('live-preview-box');
                 if (box) {
                     var r = box.getBoundingClientRect();
@@ -520,6 +602,94 @@
             contentEl.addEventListener('scroll', scheduleHydrateImages, true);
         }
 
+        // Web / Desktop Mouse, PiP & Browser Fullscreen bindings (never affects Hisense VIDAA TV)
+        if (G.isWebDesktop) {
+            var videoNode = document.getElementById('html5-fallback-video');
+            var lastMouseWakeMs = 0;
+
+            function wakePlayerControlsByMouse() {
+                var isFs = navController.playerActive && navController.playbackMode !== G.PlaybackMode.LIVE_PREVIEW;
+                if (!isFs) return;
+                var now = Date.now();
+                if (now - lastMouseWakeMs < 140) return;
+                lastMouseWakeMs = now;
+                if (navController.playerOverlay === G.PlayerOverlayState.None) {
+                    navController.setPlayerOverlay(G.PlayerOverlayState.ControlsVisible);
+                } else {
+                    resetAutoHideTimer();
+                }
+            }
+
+            if (videoNode) {
+                videoNode.addEventListener('mousemove', wakePlayerControlsByMouse);
+                videoNode.addEventListener('click', function () {
+                    if (navController.playerActive && navController.playbackMode === G.PlaybackMode.LIVE_PREVIEW && appState.state.activeLiveChannel) {
+                        appState.playLiveChannel(appState.state.activeLiveChannel, true);
+                        return;
+                    }
+                    var isFs = navController.playerActive && navController.playbackMode !== G.PlaybackMode.LIVE_PREVIEW;
+                    if (isFs && navController.playerOverlay === G.PlayerOverlayState.None) {
+                        navController.setPlayerOverlay(G.PlayerOverlayState.ControlsVisible);
+                    }
+                });
+                videoNode.addEventListener('dblclick', function () {
+                    var isFs = navController.playerActive && navController.playbackMode !== G.PlaybackMode.LIVE_PREVIEW;
+                    if (isFs && G.toggleBrowserFullscreen) G.toggleBrowserFullscreen();
+                });
+                videoNode.addEventListener('enterpictureinpicture', function () {
+                    G.renderPlayerOverlay(overlayEl, appState, navController, playerController, true);
+                });
+                videoNode.addEventListener('leavepictureinpicture', function () {
+                    G.renderPlayerOverlay(overlayEl, appState, navController, playerController, true);
+                    syncDisplayRect();
+                });
+            }
+            if (overlayEl) {
+                overlayEl.addEventListener('mousemove', wakePlayerControlsByMouse);
+            }
+
+            function onBrowserFsChange() {
+                var isFs = navController.playerActive && navController.playbackMode !== G.PlaybackMode.LIVE_PREVIEW;
+                applyDensityScale(isFs);
+                syncDisplayRect();
+                if (isFs) {
+                    G.renderPlayerOverlay(overlayEl, appState, navController, playerController, true);
+                }
+            }
+            document.addEventListener('fullscreenchange', onBrowserFsChange);
+            document.addEventListener('webkitfullscreenchange', onBrowserFsChange);
+
+            // Sync focus highlight on mouse clicks without breaking D-pad navigation
+            document.addEventListener('mousedown', function (ev) {
+                G._lastUserInputMs = Date.now();
+                var target = ev.target;
+                while (target && target !== document.body) {
+                    if (target.classList && target.classList.contains('focusable')) {
+                        G.FocusManager.setFocus(target, true);
+                        break;
+                    }
+                    target = target.parentElement;
+                }
+            }, true);
+
+            // Shift+Wheel horizontal scroll on carousels (cards-row)
+            if (contentEl) {
+                contentEl.addEventListener('wheel', function (ev) {
+                    if (!ev.shiftKey || !ev.deltaY) return;
+                    var node = ev.target;
+                    while (node && node !== contentEl) {
+                        if (node.classList && node.classList.contains('cards-row') && node.scrollWidth > node.clientWidth + 4) {
+                            ev.preventDefault();
+                            node.scrollLeft += ev.deltaY;
+                            scheduleHydrateImages();
+                            return;
+                        }
+                        node = node.parentElement;
+                    }
+                }, { passive: false });
+            }
+        }
+
         setInterval(function () {
             if (!(navController.playerActive && navController.playbackMode !== G.PlaybackMode.LIVE_PREVIEW)) {
                 G.Components.renderTopBar(topBarEl, navController.currentSection, appState.state.isConnected);
@@ -599,6 +769,48 @@
             G._lastUserInputMs = Date.now();
             var code = e.keyCode || e.which;
             var cur = G.FocusManager.getCurrent();
+
+            // On Web Desktop, never hijack keyboard input while user is typing in an editable text box
+            var activeEl = document.activeElement;
+            if (activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA') && !activeEl.readOnly) {
+                return;
+            }
+
+            // Web Desktop player shortcuts (Space=Play/Pause VOD, F=Fullscreen, P=PiP, M=Mute)
+            var isFsShortcut = navController.playerActive && navController.playbackMode !== G.PlaybackMode.LIVE_PREVIEW;
+            if (G.isWebDesktop && isFsShortcut && !e.ctrlKey && !e.altKey && !e.metaKey) {
+                if (code === 32) {
+                    e.preventDefault();
+                    if (navController.playbackMode === G.PlaybackMode.VOD_FULLSCREEN) {
+                        playerController.togglePlayPause();
+                        if (navController.playerOverlay === G.PlayerOverlayState.None) {
+                            navController.setPlayerOverlay(G.PlayerOverlayState.ControlsVisible);
+                        } else {
+                            resetAutoHideTimer();
+                        }
+                    }
+                    return;
+                }
+                if (code === 70) { // F -> Browser Fullscreen
+                    e.preventDefault();
+                    if (G.toggleBrowserFullscreen) G.toggleBrowserFullscreen();
+                    return;
+                }
+                if (code === 80) { // P -> Picture-in-Picture
+                    e.preventDefault();
+                    if (G.togglePictureInPicture) G.togglePictureInPicture();
+                    return;
+                }
+                if (code === 77) { // M -> Mute toggle (Web Desktop only)
+                    e.preventDefault();
+                    var vMute = document.getElementById('html5-fallback-video');
+                    if (vMute) {
+                        vMute.muted = !vMute.muted;
+                        appState.showToast(vMute.muted ? '🔇 Silenciado' : '🔊 Sonido activado');
+                    }
+                    return;
+                }
+            }
 
             if (code === 8 || code === 27 || code === 461 || code === 10009) {
                 e.preventDefault();

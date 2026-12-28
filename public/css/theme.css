@@ -59,3 +59,44 @@ html, body {
     width: 0;
     height: 0;
 }
+
+/* Web / Desktop Browser Mode (auto-enabled on PC/Mac; never active on Hisense VIDAA TV) */
+body.web-desktop-mode .focusable {
+    cursor: pointer;
+}
+
+body.web-desktop-mode .focusable:hover:not(.focused) {
+    border-color: rgba(243, 201, 108, 0.55);
+    background-color: rgba(27, 44, 73, 0.72);
+}
+
+body.web-desktop-mode .focusable-gold:hover:not(.focused) {
+    border-color: rgba(255, 255, 255, 0.75);
+    filter: brightness(1.08);
+}
+
+body.web-desktop-mode input,
+body.web-desktop-mode textarea {
+    user-select: text;
+    -webkit-user-select: text;
+    cursor: text;
+}
+
+body.web-desktop-mode ::-webkit-scrollbar {
+    display: block;
+    width: 6px;
+    height: 6px;
+}
+
+body.web-desktop-mode ::-webkit-scrollbar-track {
+    background: rgba(8, 13, 27, 0.45);
+}
+
+body.web-desktop-mode ::-webkit-scrollbar-thumb {
+    background: rgba(124, 152, 204, 0.35);
+    border-radius: 6px;
+}
+
+body.web-desktop-mode ::-webkit-scrollbar-thumb:hover {
+    background: rgba(232, 189, 98, 0.65);
+}

@@ -19,6 +19,14 @@
     display: none;
 }
 
+body.web-desktop-mode #html5-fallback-video.cursor-hidden {
+    cursor: none;
+}
+
+body.web-desktop-mode #html5-fallback-video.live-preview-clickable {
+    cursor: pointer;
+}
+
 .subtitle-overlay {
     position: fixed;
     bottom: 8%;
@@ -105,6 +113,19 @@
     flex: 1;
     margin: 0 20px;
     padding: 8px 0;
+}
+
+body.web-desktop-mode .player-progress-track-wrap {
+    cursor: pointer;
+    padding: 12px 0;
+}
+
+body.web-desktop-mode .player-progress-track-wrap:hover .player-progress-track {
+    height: 14px;
+}
+
+body.web-desktop-mode .player-progress-track-wrap:hover .player-seek-thumb {
+    display: block;
 }
 
 .player-progress-track {
@@ -276,4 +297,62 @@
 .player-menu-item.focused {
     background-color: #28539A !important;
     border: 2px solid #F3C96C !important;
+}
+
+body.web-desktop-mode .player-btn:hover:not(.focused) {
+    background-color: rgba(255, 255, 255, 0.22);
+    border-color: rgba(243, 201, 108, 0.72);
+}
+
+body.web-desktop-mode .player-menu-item:hover:not(.focused) {
+    background-color: #213B6B;
+    border-color: rgba(243, 201, 108, 0.65);
+}
+
+@media (max-width: 1520px) {
+    .player-top-bar {
+        padding: 20px 30px;
+    }
+    .player-controls-bar {
+        padding: 18px 28px 24px 28px;
+    }
+    .player-seek-row {
+        margin-bottom: 14px;
+        font-size: 18px;
+    }
+    .player-buttons-row {
+        flex-wrap: wrap;
+    }
+    .player-buttons-row > * + * {
+        margin-left: 8px;
+    }
+    .player-btn {
+        height: 46px;
+        padding: 0 18px;
+        font-size: 15px;
+        margin-bottom: 6px;
+    }
+    .player-submenu {
+        right: 28px;
+        bottom: 112px;
+        width: 440px;
+        max-height: 70vh;
+        padding: 18px;
+    }
+    .player-menu-item {
+        min-height: 46px;
+        padding: 10px 14px;
+        font-size: 16px;
+    }
+}
+
+@media (max-width: 1100px) {
+    .player-btn {
+        height: 40px;
+        padding: 0 13px;
+        font-size: 13px;
+    }
+    .player-submenu {
+        width: 360px;
+    }
 }
