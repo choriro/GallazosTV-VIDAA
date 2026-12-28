@@ -90,6 +90,10 @@
                 state.subtitleText = txt || '';
                 notify();
             },
+            onSubtitleNotice: function (msg) {
+                state.statusText = msg || '';
+                notify();
+            },
             onTracksChanged: function (totalTracks, aIdx, sIdx, subDisabled, probedTracks) {
                 var parsed = TrackInspector.extractFromAvPlay(totalTracks, aIdx, sIdx, subDisabled, probedTracks);
                 state.audioTracks = parsed.audioTracks;
@@ -222,7 +226,6 @@
             selectSubtitleTrack: function (trackIndex) {
                 state.subtitlesDisabled = false;
                 engine.selectSubtitleTrack(trackIndex);
-                state.subtitleTracks.forEach(function (t) { t.isSelected = (t.trackIndex === trackIndex); });
                 notify();
             },
             disableSubtitles: function () {

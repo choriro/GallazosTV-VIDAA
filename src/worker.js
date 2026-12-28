@@ -143,6 +143,136 @@ function findCrlf(buf, start) {
     return -1;
 }
 
+// --- Zero-shift Matroska (MKV) EBML Audio Track Masking ---
+// Turns unwanted audio TrackEntry (0xAE) elements into spec-compliant EBML Void (0xEC)
+// elements of the EXACT SAME BYTE LENGTH (0 bytes added/removed) so SeekHead, Cues,
+// Content-Length, and HTTP Range offsets across multi-GB MKVs stay 100% intact.
+function readEbmlVint(bytes, pos, limit, keepMarker) {
+    if (pos >= limit) return null;
+    const b0 = bytes[pos];
+    if (b0 === 0) return null;
+    let mask = 0x80;
+    let len = 1;
+    while (len <= 8 && (b0 & mask) === 0) {
+        mask >>= 1;
+        len++;
+    }
+    if (len > 8 || pos + len > limit) return null;
+    if (keepMarker) {
+        let idVal = 0;
+        for (let i = 0; i < len; i++) idVal = idVal * 256 + bytes[pos + i];
+        return { value: idVal, length: len, unknown: false };
+    }
+    const first = b0 & (mask - 1);
+    let val = first;
+    let allOnes = (first === (mask - 1));
+    for (let k = 1; k < len; k++) {
+        const bk = bytes[pos + k];
+        val = val * 256 + bk;
+        if (bk !== 0xFF) allOnes = false;
+    }
+    return { value: allOnes ? -1 : val, length: len, unknown: allOnes };
+}
+
+function readEbmlUint(bytes, start, end) {
+    let v = 0;
+    for (let i = start; i < end; i++) v = v * 256 + bytes[i];
+    return v;
+}
+
+// Returns { status: 'patched' | 'unchanged' | 'need_more', neededBytes?: number }
+function patchMkvAudioHeaderInPlace(buf, keepTrackNum) {
+    const len = buf.byteLength;
+    if (len < 16) return { status: 'need_more', neededBytes: 64 };
+    if (buf[0] !== 0x1A || buf[1] !== 0x45 || buf[2] !== 0xDF || buf[3] !== 0xA3) {
+        return { status: 'unchanged' };
+    }
+
+    let pos = 0;
+    while (pos < len) {
+        const idObj = readEbmlVint(buf, pos, len, true);
+        if (!idObj) return { status: 'need_more', neededBytes: len + 4096 };
+        pos += idObj.length;
+        const szObj = readEbmlVint(buf, pos, len, false);
+        if (!szObj) return { status: 'need_more', neededBytes: len + 4096 };
+        pos += szObj.length;
+        const id = idObj.value;
+
+        if (id === 0x18538067) {
+            // Segment: descend into children
+            continue;
+        }
+        if (id === 0x1F43B675) {
+            // Cluster reached before Tracks
+            return { status: 'unchanged' };
+        }
+        if (id === 0x1654AE6B) {
+            // Tracks element found
+            const tracksEnd = szObj.unknown ? len : (pos + szObj.value);
+            if (!szObj.unknown && tracksEnd > len) {
+                return { status: 'need_more', neededBytes: tracksEnd };
+            }
+            const limit = Math.min(len, tracksEnd);
+            const audioEntries = [];
+            let tpos = pos;
+            while (tpos < limit) {
+                const entryIdOffset = tpos;
+                const tid = readEbmlVint(buf, tpos, limit, true);
+                if (!tid) break;
+                tpos += tid.length;
+                const tsz = readEbmlVint(buf, tpos, limit, false);
+                if (!tsz) break;
+                tpos += tsz.length;
+                const tEnd = tsz.unknown ? limit : Math.min(limit, tpos + tsz.value);
+                if (tid.value === 0xAE && !tsz.unknown) {
+                    let trackNumber = 0;
+                    let trackType = 0;
+                    let flagDefaultOff = -1;
+                    let epos = tpos;
+                    while (epos < tEnd) {
+                        const eid = readEbmlVint(buf, epos, tEnd, true);
+                        if (!eid) break;
+                        epos += eid.length;
+                        const esz = readEbmlVint(buf, epos, tEnd, false);
+                        if (!esz) break;
+                        epos += esz.length;
+                        const eEnd = esz.unknown ? tEnd : Math.min(tEnd, epos + esz.value);
+                        if (eid.value === 0xD7) trackNumber = readEbmlUint(buf, epos, eEnd);
+                        else if (eid.value === 0x83) trackType = readEbmlUint(buf, epos, eEnd);
+                        else if (eid.value === 0x88 && (eEnd - epos) === 1) flagDefaultOff = epos;
+                        epos = eEnd;
+                    }
+                    if (trackType === 2 && trackNumber > 0) {
+                        audioEntries.push({ entryIdOffset, trackNumber, flagDefaultOff });
+                    }
+                }
+                tpos = tEnd;
+            }
+            const hasTarget = audioEntries.some(e => e.trackNumber === keepTrackNum);
+            if (hasTarget && audioEntries.length > 1) {
+                for (let i = 0; i < audioEntries.length; i++) {
+                    const ae = audioEntries[i];
+                    if (ae.trackNumber !== keepTrackNum) {
+                        // Replace 1-byte TrackEntry ID (0xAE) with 1-byte EBML Void ID (0xEC)
+                        buf[ae.entryIdOffset] = 0xEC;
+                    } else if (ae.flagDefaultOff >= 0) {
+                        buf[ae.flagDefaultOff] = 1;
+                    }
+                }
+                return { status: 'patched' };
+            }
+            return { status: 'unchanged' };
+        }
+        if (szObj.unknown) return { status: 'unchanged' };
+        const nextPos = pos + szObj.value;
+        if (nextPos > len) {
+            return { status: 'need_more', neededBytes: nextPos + 4096 };
+        }
+        pos = nextPos;
+    }
+    return { status: 'need_more', neededBytes: len + 8192 };
+}
+
 // Streaming HTTP/1.1 client over Cloudflare Workers official TCP socket API (`cloudflare:sockets`).
 // Handles raw public IPv4 URLs (including non-standard IPTV ports like 25461), Range 206, and chunked transfer decoding.
 async function socketHttpFetch(targetUrl, method, headersObj, timeoutMs) {
@@ -439,6 +569,7 @@ async function handleProxy(request) {
     const useAltUa = reqUrl.searchParams.get('alt_ua') === '1' || request.headers.get('X-Alt-UA') === '1';
     const rawTsMode = reqUrl.searchParams.get('raw_ts') === '1';
     const maxBytes = parseInt(reqUrl.searchParams.get('max_bytes') || '0', 10) || 0;
+    const audioTrackNum = parseInt(reqUrl.searchParams.get('audio_track') || '0', 10) || 0;
     const lowHost = target.hostname.toLowerCase();
     const isRt = lowHost.includes('rottentomatoes.com');
     const isXtreamApi = target.pathname.toLowerCase().includes('player_api.php');
@@ -583,6 +714,50 @@ async function handleProxy(request) {
 
             const cl = upstream.headers.get('Content-Length');
             if (cl) outHeaders.set('Content-Length', cl);
+
+            // Zero-shift MKV audio track selection (when requested via &audio_track=<N> and response starts at byte 0)
+            const reqRange = request.headers.get('Range') || '';
+            const startsAtZero = !reqRange || /^bytes\s*=\s*0-/i.test(reqRange);
+            if (audioTrackNum > 0 && startsAtZero && request.method === 'GET' && upstream.ok && upstream.body) {
+                const reader = upstream.body.getReader();
+                let prefix = new Uint8Array(0);
+                let streamDone = false;
+                const MAX_PATCH_SCAN = 524288;
+                while (!streamDone && prefix.byteLength < MAX_PATCH_SCAN) {
+                    const step = await reader.read();
+                    if (step.done) { streamDone = true; break; }
+                    if (step.value && step.value.byteLength > 0) {
+                        prefix = concatBytes(prefix, step.value);
+                        const res = patchMkvAudioHeaderInPlace(prefix, audioTrackNum);
+                        if (res.status === 'patched' || res.status === 'unchanged') break;
+                        if (res.neededBytes && res.neededBytes > MAX_PATCH_SCAN) break;
+                    }
+                }
+                const patchedStream = new ReadableStream({
+                    start(ctrl) {
+                        if (prefix.byteLength > 0) ctrl.enqueue(prefix);
+                        if (streamDone) ctrl.close();
+                    },
+                    async pull(ctrl) {
+                        if (streamDone) { ctrl.close(); return; }
+                        try {
+                            const { done, value } = await reader.read();
+                            if (done) { streamDone = true; ctrl.close(); }
+                            else if (value) ctrl.enqueue(value);
+                        } catch (e) {
+                            ctrl.error(e);
+                        }
+                    },
+                    cancel() {
+                        try { reader.cancel(); } catch {}
+                    }
+                });
+                return new Response(patchedStream, {
+                    status: upstream.status,
+                    headers: outHeaders
+                });
+            }
+
             return new Response(upstream.body, {
                 status: upstream.status,
                 headers: outHeaders
@@ -621,7 +796,7 @@ async function handleStaticAsset(request, env) {
     }
 
     const isMediaAsset = pathname.startsWith('/assets/');
-    const cacheBust = isMediaAsset ? '' : '?v=1.0.4c';
+    const cacheBust = isMediaAsset ? '' : '?v=1.0.5';
     let upstreamResp = null;
     for (let i = 0; i < STATIC_ORIGINS.length; i++) {
         const candidateUrl = STATIC_ORIGINS[i] + pathname + cacheBust;
@@ -671,8 +846,9 @@ export default {
             return new Response(JSON.stringify({
                 ok: true,
                 app: 'GallazosTV-VIDAA',
-                version: '1.0.4',
+                version: '1.0.5',
                 sockets: true,
+                mkvAudioMask: true,
                 reference: 'Android TV v1.7.16 (1048f80)'
             }), {
                 status: 200,

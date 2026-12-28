@@ -88,6 +88,8 @@
         var m = appState.state.currentMedia;
         var mediaId = m ? (m.item.id || m.item.streamId || '') : '';
         var isFav = appState.isCurrentPlaybackFavorite();
+        var audioSig = (playerController.state.audioTracks || []).map(function (t) { return (t.isSelected ? '*' : '') + t.trackIndex + ':' + t.label; }).join(',');
+        var subSig = (playerController.state.subtitleTracks || []).map(function (t) { return (t.isSelected ? '*' : '') + t.trackIndex + ':' + t.label; }).join(',');
         var sig = [
             isFullscreen ? '1' : '0',
             navController.playbackMode,
@@ -95,8 +97,8 @@
             mediaId,
             playerController.state.isPlaying ? '1' : '0',
             isFav ? '1' : '0',
-            playerController.state.audioTracks.length,
-            playerController.state.subtitleTracks.length,
+            audioSig,
+            subSig,
             playerController.state.subtitlesDisabled ? '1' : '0',
             playerController.state.aspectMode,
             appState.state.onlineSubStatus || '',

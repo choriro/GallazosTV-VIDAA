@@ -1,8 +1,8 @@
 (function (global) {
     'use strict';
 
-    var PROBE_BYTES = 262144; // 256 KB covers MKV EBML Tracks & faststart MP4 moov
-    var PROBE_TIMEOUT_MS = 1600;
+    var PROBE_BYTES = 262144; // 256 KB covers MKV EBML Tracks/Info/SeekHead & faststart MP4 moov
+    var PROBE_TIMEOUT_MS = 9000;
     var cache = {};
 
     function decodeUtf8(bytes, start, end) {
@@ -46,6 +46,17 @@
         return val;
     }
 
+    function readFloat(bytes, start, end) {
+        var len = end - start;
+        if (len !== 4 && len !== 8) return 0;
+        try {
+            var dv = new DataView(bytes.buffer, bytes.byteOffset + start, len);
+            return len === 4 ? dv.getFloat32(0, false) : dv.getFloat64(0, false);
+        } catch (e) {
+            return 0;
+        }
+    }
+
     // Read EBML Variable Size Integer (VINT)
     function readVint(bytes, pos, limit, keepMarker) {
         if (pos >= limit) return null;
@@ -79,7 +90,7 @@
     }
 
     function parseMkvTrackEntry(bytes, start, end) {
-        // Per Matroska EBML spec & AndroidX Media3 MatroskaExtractor, Language (0x22B59C) defaults to 'eng' when omitted
+        // Per Matroska EBML spec, Language (0x22B59C) defaults to 'eng' when omitted
         var entry = {
             trackNumber: 0,
             trackType: 0,
@@ -89,7 +100,9 @@
             codecId: '',
             forced: false,
             isDefault: true,
-            channels: 0
+            channels: 0,
+            compAlgo: -1,
+            compSettings: null
         };
         var pos = start;
         while (pos < end) {
@@ -134,19 +147,170 @@
                     }
                     apos = aEnd;
                 }
+            } else if (id === 0x6D80) {
+                // ContentEncodings -> ContentEncoding (0x6240) -> ContentCompression (0x5034)
+                var epos = pos;
+                while (epos < childEnd) {
+                    var eid = readVint(bytes, epos, childEnd, true);
+                    if (!eid) break;
+                    epos += eid.length;
+                    var esz = readVint(bytes, epos, childEnd, false);
+                    if (!esz) break;
+                    epos += esz.length;
+                    var eEnd = esz.unknown ? childEnd : Math.min(childEnd, epos + esz.value);
+                    if (eid.value === 0x6240) {
+                        var cpos = epos;
+                        while (cpos < eEnd) {
+                            var cid = readVint(bytes, cpos, eEnd, true);
+                            if (!cid) break;
+                            cpos += cid.length;
+                            var csz = readVint(bytes, cpos, eEnd, false);
+                            if (!csz) break;
+                            cpos += csz.length;
+                            var cEnd = csz.unknown ? eEnd : Math.min(eEnd, cpos + csz.value);
+                            if (cid.value === 0x5034) {
+                                // Default ContentCompAlgo is 0 (zlib) if ContentCompression element is present
+                                entry.compAlgo = 0;
+                                var ppos = cpos;
+                                while (ppos < cEnd) {
+                                    var pid = readVint(bytes, ppos, cEnd, true);
+                                    if (!pid) break;
+                                    ppos += pid.length;
+                                    var psz = readVint(bytes, ppos, cEnd, false);
+                                    if (!psz) break;
+                                    ppos += psz.length;
+                                    var pEnd = psz.unknown ? cEnd : Math.min(cEnd, ppos + psz.value);
+                                    if (pid.value === 0x4254) {
+                                        entry.compAlgo = readUint(bytes, ppos, pEnd);
+                                    } else if (pid.value === 0x4255) {
+                                        entry.compSettings = bytes.slice(ppos, pEnd);
+                                    }
+                                    ppos = pEnd;
+                                }
+                            }
+                            cpos = cEnd;
+                        }
+                    }
+                    epos = eEnd;
+                }
             }
             pos = childEnd;
         }
         return entry;
     }
 
-    function parseMkv(bytes) {
+    function parseMkvTracksPayload(bytes, start, end, audioOut, subsOut) {
+        var tpos = start;
+        while (tpos < end) {
+            var tid = readVint(bytes, tpos, end, true);
+            if (!tid) break;
+            tpos += tid.length;
+            var tsz = readVint(bytes, tpos, end, false);
+            if (!tsz) break;
+            tpos += tsz.length;
+            var tEnd = tsz.unknown ? end : Math.min(end, tpos + tsz.value);
+            if (tid.value === 0xAE) {
+                var tr = parseMkvTrackEntry(bytes, tpos, tEnd);
+                var bcp = (tr.langBcp47 && tr.langBcp47.toLowerCase() !== 'und') ? tr.langBcp47 : '';
+                var iso = (tr.lang && tr.lang.toLowerCase() !== 'und') ? tr.lang : '';
+                var chosenLang = bcp || iso || '';
+                var item = {
+                    trackNumber: tr.trackNumber,
+                    name: tr.name,
+                    language: chosenLang,
+                    codec: tr.codecId,
+                    forced: tr.forced,
+                    isDefault: tr.isDefault,
+                    channels: tr.channels,
+                    compAlgo: tr.compAlgo,
+                    compSettings: tr.compSettings
+                };
+                if (tr.trackType === 2) audioOut.push(item);
+                else if (tr.trackType === 17) subsOut.push(item);
+            }
+            tpos = tEnd;
+        }
+    }
+
+    function parseMkvInfoPayload(bytes, start, end) {
+        var timestampScale = 1000000;
+        var rawDuration = 0;
+        var pos = start;
+        while (pos < end) {
+            var idObj = readVint(bytes, pos, end, true);
+            if (!idObj) break;
+            pos += idObj.length;
+            var szObj = readVint(bytes, pos, end, false);
+            if (!szObj) break;
+            pos += szObj.length;
+            var childEnd = szObj.unknown ? end : Math.min(end, pos + szObj.value);
+            if (idObj.value === 0x2AD7B1) {
+                var ts = readUint(bytes, pos, childEnd);
+                if (ts > 0) timestampScale = ts;
+            } else if (idObj.value === 0x4489) {
+                rawDuration = readFloat(bytes, pos, childEnd);
+            }
+            pos = childEnd;
+        }
+        return {
+            timestampScale: timestampScale,
+            durationMs: rawDuration > 0 ? Math.round((rawDuration * timestampScale) / 1000000) : 0
+        };
+    }
+
+    function parseMkvSeekHeadPayload(bytes, start, end, seekOut) {
+        var pos = start;
+        while (pos < end) {
+            var idObj = readVint(bytes, pos, end, true);
+            if (!idObj) break;
+            pos += idObj.length;
+            var szObj = readVint(bytes, pos, end, false);
+            if (!szObj) break;
+            pos += szObj.length;
+            var childEnd = szObj.unknown ? end : Math.min(end, pos + szObj.value);
+            if (idObj.value === 0x4DBB) {
+                var targetId = 0;
+                var targetPos = -1;
+                var spos = pos;
+                while (spos < childEnd) {
+                    var sid = readVint(bytes, spos, childEnd, true);
+                    if (!sid) break;
+                    spos += sid.length;
+                    var ssz = readVint(bytes, spos, childEnd, false);
+                    if (!ssz) break;
+                    spos += ssz.length;
+                    var sEnd = ssz.unknown ? childEnd : Math.min(childEnd, spos + ssz.value);
+                    if (sid.value === 0x53AB) {
+                        targetId = readUint(bytes, spos, sEnd);
+                    } else if (sid.value === 0x53AC) {
+                        targetPos = readUint(bytes, spos, sEnd);
+                    }
+                    spos = sEnd;
+                }
+                if (targetPos >= 0) {
+                    if (targetId === 0x1654AE6B && seekOut.tracksPos < 0) seekOut.tracksPos = targetPos;
+                    else if (targetId === 0x1549A966 && seekOut.infoPos < 0) seekOut.infoPos = targetPos;
+                    else if (targetId === 0x1C53BB6B && seekOut.cuesPos < 0) seekOut.cuesPos = targetPos;
+                }
+            }
+            pos = childEnd;
+        }
+    }
+
+    function parseMkv(bytes, totalSize) {
         var audio = [];
         var subtitles = [];
+        var seekHead = { tracksPos: -1, infoPos: -1, cuesPos: -1 };
+        var segmentDataOffset = 0;
+        var timestampScale = 1000000;
+        var durationMs = 0;
+        var firstClusterOffset = -1;
+        var foundTracks = false;
         var len = bytes.length;
         var pos = 0;
 
         while (pos < len) {
+            var elemStart = pos;
             var idObj = readVint(bytes, pos, len, true);
             if (!idObj) break;
             pos += idObj.length;
@@ -157,47 +321,42 @@
             var id = idObj.value;
 
             if (id === 0x18538067) {
-                // Segment: descend directly into children
+                // Segment: record data start and descend directly into children
+                segmentDataOffset = pos;
                 continue;
+            } else if (id === 0x114D9B74) {
+                parseMkvSeekHeadPayload(bytes, pos, elemEnd, seekHead);
+            } else if (id === 0x1549A966) {
+                var info = parseMkvInfoPayload(bytes, pos, elemEnd);
+                timestampScale = info.timestampScale;
+                if (info.durationMs > 0) durationMs = info.durationMs;
             } else if (id === 0x1654AE6B) {
-                // Tracks master element
-                var tpos = pos;
-                while (tpos < elemEnd) {
-                    var tid = readVint(bytes, tpos, elemEnd, true);
-                    if (!tid) break;
-                    tpos += tid.length;
-                    var tsz = readVint(bytes, tpos, elemEnd, false);
-                    if (!tsz) break;
-                    tpos += tsz.length;
-                    var tEnd = tsz.unknown ? elemEnd : Math.min(elemEnd, tpos + tsz.value);
-                    if (tid.value === 0xAE) {
-                        var tr = parseMkvTrackEntry(bytes, tpos, tEnd);
-                        var bcp = (tr.langBcp47 && tr.langBcp47.toLowerCase() !== 'und') ? tr.langBcp47 : '';
-                        var iso = (tr.lang && tr.lang.toLowerCase() !== 'und') ? tr.lang : '';
-                        var chosenLang = bcp || iso || '';
-                        var item = {
-                            trackNumber: tr.trackNumber,
-                            name: tr.name,
-                            language: chosenLang,
-                            codec: tr.codecId,
-                            forced: tr.forced,
-                            isDefault: tr.isDefault,
-                            channels: tr.channels
-                        };
-                        if (tr.trackType === 2) audio.push(item);
-                        else if (tr.trackType === 17) subtitles.push(item);
-                    }
-                    tpos = tEnd;
+                foundTracks = true;
+                parseMkvTracksPayload(bytes, pos, elemEnd, audio, subtitles);
+            } else if (id === 0x1C53BB6B) {
+                if (seekHead.cuesPos < 0 && segmentDataOffset > 0) {
+                    seekHead.cuesPos = elemStart - segmentDataOffset;
                 }
-                break;
             } else if (id === 0x1F43B675) {
-                // Cluster reached: header finished
+                firstClusterOffset = elemStart;
                 break;
             }
             pos = elemEnd;
         }
 
-        return { container: 'mkv', audio: audio, subtitles: subtitles };
+        return {
+            container: 'mkv',
+            audio: audio,
+            subtitles: subtitles,
+            foundTracks: foundTracks,
+            segmentDataOffset: segmentDataOffset,
+            timestampScale: timestampScale,
+            durationMs: durationMs,
+            totalSize: totalSize || 0,
+            firstClusterOffset: firstClusterOffset,
+            seekHead: seekHead,
+            cuesOffset: (segmentDataOffset > 0 && seekHead.cuesPos >= 0) ? (segmentDataOffset + seekHead.cuesPos) : -1
+        };
     }
 
     // ISO-BMFF / MP4 box reader
@@ -287,7 +446,7 @@
         };
     }
 
-    function parseMp4(bytes) {
+    function parseMp4(bytes, totalSize) {
         var audio = [];
         var subtitles = [];
         var pos = 0;
@@ -322,80 +481,75 @@
             }
             pos = box.boxEnd;
         }
-        return { container: 'mp4', foundMoov: foundMoov, nextTopOffset: nextTopOffset, audio: audio, subtitles: subtitles };
+        return {
+            container: 'mp4',
+            foundMoov: foundMoov,
+            nextTopOffset: nextTopOffset,
+            totalSize: totalSize || 0,
+            audio: audio,
+            subtitles: subtitles
+        };
     }
 
-    function parseBuffer(arrayBuffer) {
+    function parseBuffer(arrayBuffer, totalSize) {
         if (!arrayBuffer) return null;
         var bytes = new Uint8Array(arrayBuffer);
         if (bytes.length < 16) return null;
         // MKV / WebM EBML magic: 1A 45 DF A3
         if (bytes[0] === 0x1A && bytes[1] === 0x45 && bytes[2] === 0xDF && bytes[3] === 0xA3) {
-            return parseMkv(bytes);
+            return parseMkv(bytes, totalSize);
         }
         // MP4 / MOV magic: bytes 4..7 == 'ftyp' or 'moov'
         var b4 = readAscii(bytes, 4, 8);
         if (b4 === 'ftyp' || b4 === 'moov' || b4 === 'wide' || b4 === 'free' || b4 === 'styp') {
-            return parseMp4(bytes);
+            return parseMp4(bytes, totalSize);
         }
         return null;
     }
 
-    function binaryStringToBuffer(str, maxBytes) {
-        if (!str) return null;
-        var len = Math.min(str.length, maxBytes);
-        if (len < 16) return null;
-        var arr = new Uint8Array(len);
-        for (var i = 0; i < len; i++) {
-            arr[i] = str.charCodeAt(i) & 0xFF;
-        }
-        return arr.buffer;
+    function parseContentRangeTotal(hdr) {
+        if (!hdr) return 0;
+        var m = /\/(\d+)\s*$/.exec(String(hdr));
+        return m ? (parseInt(m[1], 10) || 0) : 0;
     }
 
-    function fetchRangeBuffer(targetUrl, startByte, byteCount, timeoutMs) {
+    function buildRangeUrl(rawUrl, byteCount) {
+        if (global.Gallazos && global.Gallazos.HttpClient && global.Gallazos.HttpClient.hasProxy() && /^https?:\/\//i.test(rawUrl)) {
+            return global.Gallazos.HttpClient.proxyUrl(rawUrl, byteCount);
+        }
+        return rawUrl;
+    }
+
+    function fetchRangeBuffer(rawUrl, startByte, byteCount, timeoutMs) {
         return new Promise(function (resolve) {
             var done = false;
+            var targetUrl = buildRangeUrl(rawUrl, byteCount);
             var xhr = new XMLHttpRequest();
             var timer = setTimeout(function () {
                 if (done) return;
-                var partial = null;
-                try {
-                    if (xhr.responseText && xhr.responseText.length >= 64) {
-                        partial = binaryStringToBuffer(xhr.responseText, byteCount);
-                    }
-                } catch (e0) {}
                 done = true;
                 try { xhr.abort(); } catch (e) {}
-                resolve(partial);
+                resolve(null);
             }, timeoutMs);
 
-            function finish(buf) {
+            function finish(result) {
                 if (done) return;
                 done = true;
                 clearTimeout(timer);
-                resolve(buf || null);
+                resolve(result || null);
             }
 
             try {
                 xhr.open('GET', targetUrl, true);
-                if (xhr.overrideMimeType) {
-                    xhr.overrideMimeType('text/plain; charset=x-user-defined');
-                }
+                xhr.responseType = 'arraybuffer';
                 xhr.setRequestHeader('Range', 'bytes=' + startByte + '-' + (startByte + byteCount - 1));
-                xhr.onprogress = function () {
-                    if (done) return;
-                    try {
-                        // If server ignored Range (HTTP 200) and is streaming the full file, stop as soon as we have byteCount
-                        if (xhr.status === 200 && xhr.responseText && xhr.responseText.length >= byteCount) {
-                            var buf = binaryStringToBuffer(xhr.responseText, byteCount);
-                            try { xhr.abort(); } catch (e) {}
-                            finish(buf);
-                        }
-                    } catch (e2) {}
-                };
                 xhr.onload = function () {
-                    if (xhr.status === 200 || xhr.status === 206) {
-                        finish(binaryStringToBuffer(xhr.responseText, byteCount * 2));
+                    if ((xhr.status === 200 || xhr.status === 206) && xhr.response && xhr.response.byteLength >= 16) {
+                        var total = parseContentRangeTotal(xhr.getResponseHeader('Content-Range'));
+                        if (!total && xhr.status === 200) {
+                            total = parseInt(xhr.getResponseHeader('Content-Length') || '0', 10) || 0;
+                        }
+                        finish({ buffer: xhr.response, totalSize: total });
                     } else {
                         finish(null);
                     }
@@ -409,44 +563,69 @@
         });
     }
 
+    function probeUrl(url) {
+        if (!url) return Promise.resolve(null);
+        if (cache[url]) return Promise.resolve(cache[url]);
+        if (/\.m3u8(\?|$)|\.ts(\?|$)/i.test(url)) {
+            return Promise.resolve(null);
+        }
+
+        return fetchRangeBuffer(url, 0, PROBE_BYTES, PROBE_TIMEOUT_MS).then(function (res) {
+            if (!res || !res.buffer) return null;
+            var parsed = null;
+            try { parsed = parseBuffer(res.buffer, res.totalSize); } catch (e) { parsed = null; }
+            if (!parsed) return null;
+
+            // MKV with SeekHead pointing to Tracks beyond first 256 KB (e.g. cover art Attachments or trailing Tracks)
+            if (parsed.container === 'mkv' && !parsed.foundTracks && parsed.segmentDataOffset > 0 && parsed.seekHead && parsed.seekHead.tracksPos >= 0) {
+                var tracksAbs = parsed.segmentDataOffset + parsed.seekHead.tracksPos;
+                return fetchRangeBuffer(url, tracksAbs, 131072, 6000).then(function (tRes) {
+                    if (tRes && tRes.buffer) {
+                        var tb = new Uint8Array(tRes.buffer);
+                        var idObj = readVint(tb, 0, tb.length, true);
+                        if (idObj && idObj.value === 0x1654AE6B) {
+                            var szObj = readVint(tb, idObj.length, tb.length, false);
+                            if (szObj) {
+                                var start = idObj.length + szObj.length;
+                                var end = szObj.unknown ? tb.length : Math.min(tb.length, start + szObj.value);
+                                parseMkvTracksPayload(tb, start, end, parsed.audio, parsed.subtitles);
+                                parsed.foundTracks = true;
+                            }
+                        }
+                    }
+                    if (parsed.audio.length > 0 || parsed.subtitles.length > 0) {
+                        cache[url] = parsed;
+                    }
+                    return parsed;
+                });
+            }
+
+            // MP4 with moov atom at end of file
+            if (parsed.container === 'mp4' && !parsed.foundMoov && parsed.nextTopOffset > 0) {
+                return fetchRangeBuffer(url, parsed.nextTopOffset, PROBE_BYTES * 2, 6000).then(function (tailRes) {
+                    if (!tailRes || !tailRes.buffer) return parsed;
+                    var tailParsed = null;
+                    try { tailParsed = parseMp4(new Uint8Array(tailRes.buffer), res.totalSize); } catch (e2) { tailParsed = null; }
+                    if (tailParsed && (tailParsed.audio.length > 0 || tailParsed.subtitles.length > 0)) {
+                        cache[url] = tailParsed;
+                        return tailParsed;
+                    }
+                    return parsed;
+                });
+            }
+
+            if (parsed.audio.length > 0 || parsed.subtitles.length > 0) {
+                cache[url] = parsed;
+            }
+            return parsed;
+        });
+    }
+
     var ContainerProbe = {
         parseBuffer: parseBuffer,
         parseMp4: parseMp4,
-
-        probeUrl: function (url) {
-            if (!url) return Promise.resolve(null);
-            if (cache[url]) return Promise.resolve(cache[url]);
-            if (/\.m3u8(\?|$)|\.ts(\?|$)/i.test(url)) {
-                return Promise.resolve(null);
-            }
-
-            var targetUrl = url;
-            if (global.Gallazos && global.Gallazos.HttpClient && global.Gallazos.HttpClient.isLocalDev() && /^https?:\/\//i.test(url)) {
-                targetUrl = global.Gallazos.HttpClient.proxyUrl(url);
-            }
-
-            return fetchRangeBuffer(targetUrl, 0, PROBE_BYTES, PROBE_TIMEOUT_MS).then(function (buf) {
-                if (!buf) return null;
-                var parsed = null;
-                try { parsed = parseBuffer(buf); } catch (e) { parsed = null; }
-                if (parsed && parsed.container === 'mp4' && !parsed.foundMoov && parsed.nextTopOffset > 0) {
-                    return fetchRangeBuffer(targetUrl, parsed.nextTopOffset, PROBE_BYTES * 2, 1200).then(function (tailBuf) {
-                        if (!tailBuf) return parsed;
-                        var tailParsed = null;
-                        try { tailParsed = parseMp4(new Uint8Array(tailBuf)); } catch (e2) { tailParsed = null; }
-                        if (tailParsed && (tailParsed.audio.length > 0 || tailParsed.subtitles.length > 0)) {
-                            cache[url] = tailParsed;
-                            return tailParsed;
-                        }
-                        return parsed;
-                    });
-                }
-                if (parsed && (parsed.audio.length > 0 || parsed.subtitles.length > 0)) {
-                    cache[url] = parsed;
-                }
-                return parsed;
-            });
-        }
+        probeUrl: probeUrl,
+        probe: probeUrl
     };
 
     global.Gallazos = global.Gallazos || {};

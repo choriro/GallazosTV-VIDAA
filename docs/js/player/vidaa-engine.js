@@ -41,12 +41,18 @@
         var currentAudioIdx = -1;
         var currentSubIdx = -1;
         var currentProbedTracks = null;
+        var selectedMkvAudioTrackNum = 0;
+        var activeNativeTextTrack = null;
+        var mkvSubExtractor = (global.Gallazos && typeof global.Gallazos.createMkvSubtitleExtractor === 'function')
+            ? global.Gallazos.createMkvSubtitleExtractor()
+            : null;
         var openSessionId = 0;
         var lastRect = { x: 0, y: 0, w: 1920, h: 1080 };
         var aspectMode = 'FIT';
         var mpegtsPlayer = null;
         var hlsPlayer = null;
         var scriptLoadQueue = {};
+        var trackEventsBound = false;
 
         function isHttpsPage() {
             return typeof global.location !== 'undefined' && global.location.protocol === 'https:';
@@ -57,13 +63,40 @@
                 typeof global.location !== 'undefined' && (global.location.protocol === 'http:' || global.location.protocol === 'https:'));
         }
 
-        function buildProxyMediaUrl(rawUrl, useAltUa, rawTs) {
+        function buildProxyMediaUrl(rawUrl, useAltUa, rawTs, audioTrackNum) {
             var base = (global.Gallazos && global.Gallazos.HttpClient && typeof global.Gallazos.HttpClient.proxyUrl === 'function')
                 ? global.Gallazos.HttpClient.proxyUrl(rawUrl)
                 : ('/__proxy__?url=' + encodeURIComponent(rawUrl));
             if (useAltUa) base += '&alt_ua=1';
             if (rawTs) base += '&raw_ts=1';
+            if (audioTrackNum && audioTrackNum > 0) base += '&audio_track=' + encodeURIComponent(String(audioTrackNum));
             return base;
+        }
+
+        function bindNativeTrackListeners(v) {
+            if (!v || trackEventsBound) return;
+            trackEventsBound = true;
+            var onTrackChange = function () { refreshTracks(); };
+            try {
+                if (v.audioTracks && typeof v.audioTracks.addEventListener === 'function') {
+                    v.audioTracks.addEventListener('addtrack', onTrackChange);
+                    v.audioTracks.addEventListener('removetrack', onTrackChange);
+                    v.audioTracks.addEventListener('change', onTrackChange);
+                }
+            } catch (e) {}
+            try {
+                if (v.textTracks && typeof v.textTracks.addEventListener === 'function') {
+                    v.textTracks.addEventListener('addtrack', onTrackChange);
+                    v.textTracks.addEventListener('removetrack', onTrackChange);
+                }
+            } catch (e2) {}
+        }
+
+        function detachNativeCueListener() {
+            if (activeNativeTextTrack) {
+                try { activeNativeTextTrack.oncuechange = null; } catch (e) {}
+                activeNativeTextTrack = null;
+            }
         }
 
         function ensureVideoEl() {
@@ -133,6 +166,13 @@
         function refreshTracks() {
             if (!callbacks.onTracksChanged) return;
             var pseudo = [];
+            var hasAudio = false;
+            var hasSubs = false;
+            var v = ensureVideoEl();
+            var probedAudio = (currentProbedTracks && Array.isArray(currentProbedTracks.audio)) ? currentProbedTracks.audio : [];
+            var probedSubs = (currentProbedTracks && Array.isArray(currentProbedTracks.subtitles)) ? currentProbedTracks.subtitles : [];
+
+            // 1. AUDIO TRACKS (HLS -> native video.audioTracks when multi-track -> probed MKV/MP4 tracks)
             if (hlsPlayer && Array.isArray(hlsPlayer.audioTracks) && hlsPlayer.audioTracks.length > 0) {
                 for (var hi = 0; hi < hlsPlayer.audioTracks.length; hi++) {
                     var ht = hlsPlayer.audioTracks[hi];
@@ -143,7 +183,48 @@
                     });
                 }
                 currentAudioIdx = hlsPlayer.audioTrack;
+                hasAudio = true;
+            } else if (v && v.audioTracks && v.audioTracks.length > 0 &&
+                (v.audioTracks.length >= 2 || probedAudio.length <= v.audioTracks.length)) {
+                for (var ai = 0; ai < v.audioTracks.length; ai++) {
+                    var at = v.audioTracks[ai];
+                    if (at.enabled) currentAudioIdx = ai;
+                    pseudo.push({
+                        type: 'AUDIO',
+                        index: ai,
+                        extra_info: { language: at.language || '', name: at.label || '' }
+                    });
+                }
+                if (currentAudioIdx < 0) currentAudioIdx = 0;
+                hasAudio = true;
+            } else if (probedAudio.length > 0) {
+                // Expose all MKV/MP4 container audio tracks (indices 200+ switch via zero-shift EBML proxy)
+                var chosenOrd = 0;
+                for (var pai = 0; pai < probedAudio.length; pai++) {
+                    if (selectedMkvAudioTrackNum > 0 && probedAudio[pai].trackNumber === selectedMkvAudioTrackNum) {
+                        chosenOrd = pai;
+                    } else if (selectedMkvAudioTrackNum === 0 && probedAudio[pai].isDefault && chosenOrd === 0) {
+                        chosenOrd = pai;
+                    }
+                    pseudo.push({
+                        type: 'AUDIO',
+                        index: 200 + pai,
+                        extra_info: {
+                            language: probedAudio[pai].language || '',
+                            name: probedAudio[pai].name || '',
+                            codec: probedAudio[pai].codec || '',
+                            channels: probedAudio[pai].channels || 0,
+                            isMkvProbed: currentProbedTracks.container === 'mkv'
+                        }
+                    });
+                }
+                if (currentAudioIdx < 200 || currentAudioIdx >= 200 + probedAudio.length) {
+                    currentAudioIdx = 200 + chosenOrd;
+                }
+                hasAudio = true;
             }
+
+            // 2. SUBTITLE TRACKS (HLS -> native video.textTracks -> probed MKV/MP4 tracks)
             if (hlsPlayer && Array.isArray(hlsPlayer.subtitleTracks) && hlsPlayer.subtitleTracks.length > 0) {
                 for (var si = 0; si < hlsPlayer.subtitleTracks.length; si++) {
                     var st = hlsPlayer.subtitleTracks[si];
@@ -154,42 +235,39 @@
                     });
                 }
                 currentSubIdx = hlsPlayer.subtitleTrack;
+                hasSubs = true;
+            } else if (v && v.textTracks && v.textTracks.length > 0 &&
+                (probedSubs.length === 0 || v.textTracks.length >= probedSubs.length)) {
+                for (var ti = 0; ti < v.textTracks.length; ti++) {
+                    var tt = v.textTracks[ti];
+                    if (tt.mode === 'showing' || tt === activeNativeTextTrack) currentSubIdx = ti;
+                    pseudo.push({
+                        type: 'TEXT',
+                        index: ti,
+                        extra_info: { language: tt.language || '', name: tt.label || '' }
+                    });
+                }
+                hasSubs = true;
+            } else if (probedSubs.length > 0) {
+                // Expose embedded MKV/MP4 subtitle tracks (indices 100+ extracted live via MkvSubtitleExtractor)
+                for (var psi = 0; psi < probedSubs.length; psi++) {
+                    pseudo.push({
+                        type: 'TEXT',
+                        index: 100 + psi,
+                        extra_info: {
+                            language: probedSubs[psi].language || '',
+                            name: probedSubs[psi].name || '',
+                            codec: probedSubs[psi].codec || '',
+                            isMkvProbed: currentProbedTracks.container === 'mkv'
+                        }
+                    });
+                }
+                hasSubs = true;
             }
-            var v = ensureVideoEl();
-            if (v && pseudo.length === 0) {
-                if (v.audioTracks && v.audioTracks.length > 0) {
-                    for (var ai = 0; ai < v.audioTracks.length; ai++) {
-                        var at = v.audioTracks[ai];
-                        if (at.enabled) currentAudioIdx = ai;
-                        pseudo.push({
-                            type: 'AUDIO',
-                            index: ai,
-                            extra_info: { language: at.language || '', name: at.label || '' }
-                        });
-                    }
-                }
-                if (v.textTracks && v.textTracks.length > 0) {
-                    for (var ti = 0; ti < v.textTracks.length; ti++) {
-                        var tt = v.textTracks[ti];
-                        if (tt.mode === 'showing') currentSubIdx = ti;
-                        pseudo.push({
-                            type: 'TEXT',
-                            index: ti,
-                            extra_info: { language: tt.language || '', name: tt.label || '' }
-                        });
-                    }
-                }
+
+            if (hasAudio || hasSubs || pseudo.length === 0) {
+                callbacks.onTracksChanged(pseudo, currentAudioIdx, currentSubIdx, subtitlesDisabled, currentProbedTracks);
             }
-            if (pseudo.length === 0 && currentProbedTracks) {
-                if (currentAudioIdx < 0 && currentProbedTracks.audio.length > 0) currentAudioIdx = 0;
-                for (var pai = 0; pai < currentProbedTracks.audio.length; pai++) {
-                    pseudo.push({ type: 'AUDIO', index: pai, extra_info: {} });
-                }
-                for (var psi = 0; psi < currentProbedTracks.subtitles.length; psi++) {
-                    pseudo.push({ type: 'TEXT', index: 100 + psi, extra_info: {} });
-                }
-            }
-            callbacks.onTracksChanged(pseudo, currentAudioIdx, currentSubIdx, subtitlesDisabled, currentProbedTracks);
         }
 
         function classifyFriendlyError(rawErr) {
@@ -224,12 +302,17 @@
             }
         }
 
-        function stopInternal(hideVideo) {
+        function stopInternal(hideVideo, keepSubtitleExtractor) {
             clearTimers();
             destroyMediaEngines();
+            detachNativeCueListener();
+            if (!keepSubtitleExtractor && mkvSubExtractor) {
+                mkvSubExtractor.stop();
+            }
             var v = ensureVideoEl();
             if (v) {
                 v.onloadedmetadata = null;
+                v.oncanplay = null;
                 v.onplaying = null;
                 v.onwaiting = null;
                 v.ontimeupdate = null;
@@ -247,11 +330,12 @@
         function startHtml5Attempt(att, startMs, sid, onAttemptFail) {
             var v = ensureVideoEl();
             if (!v || sid !== openSessionId) return;
+            bindNativeTrackListeners(v);
             destroyMediaEngines();
             applyAspect(aspectMode);
 
             var playUrl = att.useProxy
-                ? buildProxyMediaUrl(att.url, !!att.useAltUa, !!att.rawTs)
+                ? buildProxyMediaUrl(att.url, !!att.useAltUa, !!att.rawTs, att.audioTrackNum || 0)
                 : att.url;
 
             var failedOnce = false;
@@ -294,11 +378,16 @@
                 if (callbacks.onReady) callbacks.onReady((v.duration && isFinite(v.duration)) ? v.duration * 1000 : 0);
                 refreshTracks();
             };
+            v.oncanplay = function () {
+                if (sid !== openSessionId) return;
+                refreshTracks();
+            };
             v.onplaying = function () {
                 if (sid !== openSessionId) return;
                 readyFired = true;
                 clearTimers();
                 if (callbacks.onBuffering) callbacks.onBuffering(false);
+                refreshTracks();
             };
             v.onwaiting = function () {
                 if (sid !== openSessionId) return;
@@ -306,7 +395,12 @@
             };
             v.ontimeupdate = function () {
                 if (sid !== openSessionId) return;
-                if (callbacks.onTimeUpdate) callbacks.onTimeUpdate((v.currentTime || 0) * 1000);
+                var posMs = (v.currentTime || 0) * 1000;
+                var durMs = (v.duration && isFinite(v.duration)) ? v.duration * 1000 : 0;
+                if (mkvSubExtractor && mkvSubExtractor.isActive()) {
+                    mkvSubExtractor.onTimeUpdate(posMs, durMs);
+                }
+                if (callbacks.onTimeUpdate) callbacks.onTimeUpdate(posMs);
             };
             v.onended = function () {
                 if (sid !== openSessionId) return;
@@ -429,6 +523,9 @@
                 currentAudioIdx = -1;
                 currentSubIdx = -1;
                 currentProbedTracks = null;
+                selectedMkvAudioTrackNum = 0;
+                subtitlesDisabled = false;
+                if (mkvSubExtractor) mkvSubExtractor.stop();
                 var startMs = opts.startPositionMs || 0;
                 var canDirectHttps = !isHttpsPage() || /^https:\/\//i.test(url);
                 var proxyAvail = hasSameOriginProxy();
@@ -519,12 +616,15 @@
 
                 startHtml5Attempt(attempts[0], startMs, sid, tryNextAttempt);
 
-                if (!isLive && global.Gallazos && global.Gallazos.ContainerProbe && typeof global.Gallazos.ContainerProbe.probe === 'function') {
-                    global.Gallazos.ContainerProbe.probe(url).then(function (probed) {
-                        if (sid !== openSessionId || !probed) return;
-                        currentProbedTracks = probed;
-                        refreshTracks();
-                    }).catch(function () {});
+                if (!isLive && global.Gallazos && global.Gallazos.ContainerProbe) {
+                    var probeFn = global.Gallazos.ContainerProbe.probeUrl || global.Gallazos.ContainerProbe.probe;
+                    if (typeof probeFn === 'function') {
+                        probeFn(url).then(function (probed) {
+                            if (sid !== openSessionId || !probed) return;
+                            currentProbedTracks = probed;
+                            refreshTracks();
+                        }).catch(function () {});
+                    }
                 }
             },
 
@@ -548,57 +648,156 @@
 
             seekTo: function (ms) {
                 if (isLive) return;
+                var targetMs = Math.max(0, ms);
+                if (mkvSubExtractor && mkvSubExtractor.isActive()) {
+                    mkvSubExtractor.onSeek(targetMs);
+                }
                 var v = ensureVideoEl();
                 if (v) {
-                    try { v.currentTime = Math.max(0, ms) / 1000; } catch (e) {}
+                    try { v.currentTime = targetMs / 1000; } catch (e) {}
                 }
             },
 
             stop: function () {
                 openSessionId++;
-                stopInternal(true);
+                selectedMkvAudioTrackNum = 0;
+                stopInternal(true, false);
             },
 
             refreshTracks: refreshTracks,
 
             selectAudioTrack: function (trackIndex) {
-                currentAudioIdx = Number(trackIndex);
-                if (hlsPlayer && Array.isArray(hlsPlayer.audioTracks)) {
-                    hlsPlayer.audioTrack = currentAudioIdx;
+                var idx = Number(trackIndex);
+                currentAudioIdx = idx;
+                if (hlsPlayer && Array.isArray(hlsPlayer.audioTracks) && idx >= 0 && idx < hlsPlayer.audioTracks.length) {
+                    hlsPlayer.audioTrack = idx;
                     refreshTracks();
                     return;
                 }
                 var v = ensureVideoEl();
-                if (v && v.audioTracks && v.audioTracks.length > 0) {
+                if (v && v.audioTracks && v.audioTracks.length > 1 && idx >= 0 && idx < v.audioTracks.length) {
                     for (var i = 0; i < v.audioTracks.length; i++) {
-                        v.audioTracks[i].enabled = (i === currentAudioIdx);
+                        v.audioTracks[i].enabled = (i === idx);
                     }
+                    // Tiny seek nudge flushes hardware audio pipeline on Smart TV Chromium/WebKit engines
+                    try {
+                        if (!v.paused && v.currentTime > 0.2) {
+                            v.currentTime = Math.max(0, v.currentTime - 0.05);
+                        }
+                    } catch (e) {}
                     refreshTracks();
+                    return;
                 }
+                // Fallback for Chromium/VIDAA without native video.audioTracks:
+                // Zero-shift MKV EBML track masking in Cloudflare Worker (&audio_track=<trackNumber>)
+                if (idx >= 200 && currentProbedTracks && currentProbedTracks.container === 'mkv' && Array.isArray(currentProbedTracks.audio)) {
+                    var probedIdx = idx - 200;
+                    var chosen = currentProbedTracks.audio[probedIdx];
+                    if (chosen && chosen.trackNumber > 0 && hasSameOriginProxy()) {
+                        var resumeMs = (v && v.currentTime && isFinite(v.currentTime)) ? Math.round(v.currentTime * 1000) : 0;
+                        selectedMkvAudioTrackNum = chosen.trackNumber;
+                        var sid = openSessionId;
+                        var activeAtt = attempts[attemptIdx] || { url: currentUrl, kind: 'NATIVE_VIDEO', useProxy: true, useAltUa: false };
+                        var reloadAtt = {
+                            url: currentUrl,
+                            kind: 'NATIVE_VIDEO',
+                            useProxy: true,
+                            useAltUa: !!activeAtt.useAltUa,
+                            audioTrackNum: chosen.trackNumber,
+                            statusLabel: 'Cambiando pista de audio…'
+                        };
+                        if (callbacks.onFallback) callbacks.onFallback('Cambiando pista de audio…');
+                        stopInternal(false, true);
+                        startHtml5Attempt(reloadAtt, resumeMs, sid, function () {
+                            // If browser doesn't support the selected audio codec (e.g. DTS/TrueHD), fall back gracefully
+                            selectedMkvAudioTrackNum = 0;
+                            if (callbacks.onFallback) callbacks.onFallback('Códec de audio no soportado en navegador; volviendo a pista principal…');
+                            stopInternal(false, true);
+                            startHtml5Attempt({ url: currentUrl, kind: 'NATIVE_VIDEO', useProxy: true, useAltUa: !!activeAtt.useAltUa, audioTrackNum: 0 }, resumeMs, sid, null);
+                            return true;
+                        });
+                        refreshTracks();
+                        return;
+                    }
+                }
+                refreshTracks();
             },
 
             selectSubtitleTrack: function (trackIndex) {
+                var idx = Number(trackIndex);
                 externalCues = [];
                 subtitlesDisabled = false;
-                currentSubIdx = Number(trackIndex);
-                if (hlsPlayer && Array.isArray(hlsPlayer.subtitleTracks)) {
-                    hlsPlayer.subtitleTrack = currentSubIdx;
+                currentSubIdx = idx;
+                detachNativeCueListener();
+                if (mkvSubExtractor) mkvSubExtractor.stop();
+                if (callbacks.onSubtitleText) callbacks.onSubtitleText('');
+
+                if (hlsPlayer && Array.isArray(hlsPlayer.subtitleTracks) && idx >= 0 && idx < hlsPlayer.subtitleTracks.length) {
+                    hlsPlayer.subtitleTrack = idx;
                     refreshTracks();
                     return;
                 }
                 var v = ensureVideoEl();
-                if (v && v.textTracks && v.textTracks.length > 0) {
+                if (v && v.textTracks && v.textTracks.length > 0 && idx >= 0 && idx < v.textTracks.length) {
                     for (var i = 0; i < v.textTracks.length; i++) {
-                        v.textTracks[i].mode = (i === currentSubIdx) ? 'showing' : 'disabled';
+                        v.textTracks[i].mode = (i === idx) ? 'hidden' : 'disabled';
                     }
+                    activeNativeTextTrack = v.textTracks[idx];
+                    activeNativeTextTrack.oncuechange = function () {
+                        if (!activeNativeTextTrack || subtitlesDisabled) return;
+                        var cues = activeNativeTextTrack.activeCues;
+                        var lines = [];
+                        if (cues) {
+                            for (var c = 0; c < cues.length; c++) {
+                                if (cues[c] && cues[c].text) lines.push(String(cues[c].text).replace(/<[^>]+>/g, '').trim());
+                            }
+                        }
+                        if (callbacks.onSubtitleText) callbacks.onSubtitleText(lines.join('\n'));
+                    };
                     refreshTracks();
+                    return;
                 }
+
+                // Embedded MKV subtitle track (extracted in real time via MkvSubtitleExtractor)
+                if (idx >= 100 && currentProbedTracks && currentProbedTracks.container === 'mkv' && Array.isArray(currentProbedTracks.subtitles)) {
+                    var subItem = currentProbedTracks.subtitles[idx - 100];
+                    if (subItem) {
+                        var isText = (global.Gallazos && global.Gallazos.TrackInspector && global.Gallazos.TrackInspector.isTextSubCodec)
+                            ? global.Gallazos.TrackInspector.isTextSubCodec(subItem.codec)
+                            : true;
+                        if (!isText) {
+                            subtitlesDisabled = true;
+                            currentSubIdx = -1;
+                            if (callbacks.onSubtitleNotice) {
+                                callbacks.onSubtitleNotice('Subtítulos gráficos (' + (subItem.codec || 'PGS/VobSub') + ') no se dibujan en navegador web. Usa "Buscar subtítulos en línea".');
+                            }
+                            refreshTracks();
+                            return;
+                        }
+                        if (mkvSubExtractor) {
+                            var posMs = (v && v.currentTime && isFinite(v.currentTime)) ? Math.round(v.currentTime * 1000) : 0;
+                            var durMs = (v && v.duration && isFinite(v.duration)) ? Math.round(v.duration * 1000) : (currentProbedTracks.durationMs || 0);
+                            if (callbacks.onSubtitleNotice) {
+                                callbacks.onSubtitleNotice('Cargando subtítulo interno MKV…');
+                            }
+                            mkvSubExtractor.start(currentUrl, currentProbedTracks, subItem, posMs, durMs, function () {
+                                if (!v || subtitlesDisabled) return;
+                                var curMs = Math.round((v.currentTime || 0) * 1000);
+                                var txt = mkvSubExtractor.getCueAt(curMs);
+                                if (txt && callbacks.onSubtitleText) callbacks.onSubtitleText(txt);
+                            });
+                        }
+                    }
+                }
+                refreshTracks();
             },
 
             disableSubtitles: function () {
                 externalCues = [];
                 subtitlesDisabled = true;
                 currentSubIdx = -1;
+                detachNativeCueListener();
+                if (mkvSubExtractor) mkvSubExtractor.stop();
                 if (hlsPlayer) {
                     try { hlsPlayer.subtitleTrack = -1; } catch (e) {}
                 }
@@ -614,6 +813,9 @@
 
             setExternalSrt: function (srtText) {
                 subtitlesDisabled = false;
+                currentSubIdx = -1;
+                detachNativeCueListener();
+                if (mkvSubExtractor) mkvSubExtractor.stop();
                 if (hlsPlayer) {
                     try { hlsPlayer.subtitleTrack = -1; } catch (e) {}
                 }
@@ -624,13 +826,17 @@
                     }
                 }
                 externalCues = parseSrt(srtText);
+                refreshTracks();
             },
 
             hasExternalSrt: function () {
-                return externalCues.length > 0;
+                return externalCues.length > 0 || !!(mkvSubExtractor && mkvSubExtractor.isActive());
             },
 
             getExternalCueAt: function (posMs) {
+                if (mkvSubExtractor && mkvSubExtractor.isActive()) {
+                    return mkvSubExtractor.getCueAt(posMs);
+                }
                 for (var i = 0; i < externalCues.length; i++) {
                     if (posMs >= externalCues[i].start && posMs <= externalCues[i].end) {
                         return externalCues[i].text;

@@ -130,6 +130,7 @@
         },
 
         formatCodec: formatCodec,
+        isTextSubCodec: isTextSubCodec,
 
         extractFromAvPlay: function (totalTracks, currentAudioIdx, currentSubIdx, subtitlesDisabled, probedTracks) {
             var audioList = [];
@@ -211,8 +212,12 @@
                 var sTitle = cleanString((ps && ps.name) || sExtra.title || sExtra.name || sExtra.track_title);
                 var sCodec = formatCodec((ps && ps.codec) || sExtra.fourCC || sExtra.codec);
                 var sForced = !!(ps && ps.forced) || /forzad|forced/i.test(sTitle);
+                var sIsBitmap = !!(sExtra && sExtra.isMkvProbed) && !isTextSubCodec((ps && ps.codec) || sCodec);
 
                 var sLabel = buildTrackLabel(sTitle, sLangName, sCodec, '', sForced, 'Subtítulo', si + 1);
+                if (sIsBitmap) {
+                    sLabel += ' (Imagen · usar OpenSubtitles)';
+                }
                 subList.push({
                     groupIndex: 0,
                     trackIndex: Number(st.index),
@@ -222,7 +227,7 @@
                     codec: sCodec,
                     channelCount: 0,
                     isSelected: !subtitlesDisabled && (Number(st.index) === Number(currentSubIdx)),
-                    isSupported: true,
+                    isSupported: !sIsBitmap,
                     isForced: sForced,
                     isExternal: false
                 });
