@@ -767,25 +767,41 @@
             var pos = playerController.state.currentPositionMs;
             var dur = playerController.state.durationMs;
             if (m.type === 'movie') {
+                var mDetailMeta = (state.currentMovieDetail && state.currentMovieDetail.movie &&
+                    state.currentMovieDetail.movie.streamId === m.item.streamId)
+                    ? state.currentMovieDetail.meta : null;
+                var mCachedMeta = (!mDetailMeta || !mDetailMeta.posterUrl)
+                    ? G.TmdbCacheStore.loadMetadata('movie', m.item.streamId) : null;
+                var moviePoster = (mDetailMeta && mDetailMeta.posterUrl) ||
+                    (mCachedMeta && mCachedMeta.posterUrl) ||
+                    m.item.streamIcon || '';
                 G.UserStateStore.upsertContinueWatching({
                     key: 'movie:' + m.item.streamId,
                     type: 'movie',
                     id: m.item.streamId,
                     title: m.item.name,
                     subtitle: G.TimeAndEpgUtils.formatPlaybackTime(pos),
-                    poster: m.item.streamIcon,
+                    poster: moviePoster,
                     positionMs: pos,
                     durationMs: dur,
                     updatedAt: Date.now()
                 });
             } else if (m.type === 'episode') {
+                var sDetailMeta = (state.currentSeriesDetail && state.currentSeriesDetail.series &&
+                    state.currentSeriesDetail.series.seriesId === m.series.seriesId)
+                    ? state.currentSeriesDetail.meta : null;
+                var sCachedMeta = (!sDetailMeta || !sDetailMeta.posterUrl)
+                    ? G.TmdbCacheStore.loadMetadata('series', m.series.seriesId) : null;
+                var seriesPoster = (sDetailMeta && sDetailMeta.posterUrl) ||
+                    (sCachedMeta && sCachedMeta.posterUrl) ||
+                    m.series.cover || '';
                 G.UserStateStore.upsertContinueWatching({
                     key: 'episode:' + m.item.id,
                     type: 'episode',
                     id: m.item.id,
                     title: m.series.name,
                     subtitle: 'T' + m.seasonNumber + ' · E' + m.item.episodeNum + ' · ' + m.item.title,
-                    poster: m.series.cover,
+                    poster: seriesPoster,
                     positionMs: pos,
                     durationMs: dur,
                     updatedAt: Date.now(),

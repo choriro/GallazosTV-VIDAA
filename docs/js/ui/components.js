@@ -217,10 +217,12 @@
                 var img = el('img', 'poster-img');
                 img.decoding = 'async';
                 img.setAttribute('data-lazy-src', opts.posterUrl);
+                var fallbackTried = false;
                 img.onerror = function () {
-                    if (opts.fallbackPosterLoader) {
+                    if (!fallbackTried && opts.fallbackPosterLoader) {
+                        fallbackTried = true;
                         scheduleFallbackPoster(function (url) {
-                            if (url) img.src = url;
+                            if (url && url !== img.src) img.src = url;
                             else showMonogram();
                         });
                     } else {

@@ -662,10 +662,25 @@
                 col.style.position = 'relative';
                 col.style.flexShrink = '0';
 
+                var cwIsMovie = entry.type === 'movie';
+                var cwMediaType = cwIsMovie ? 'movie' : 'series';
+                var cwTargetId = cwIsMovie ? entry.id : (entry.seriesId || entry.id);
+                var cwCatalogItem = cwIsMovie ? moviesById[entry.id] : seriesById[entry.seriesId];
+                var cwCachedMeta = (G.TmdbCacheStore && cwTargetId) ? G.TmdbCacheStore.loadMetadata(cwMediaType, cwTargetId) : null;
+                var cwPosterUrl = (cwCachedMeta && cwCachedMeta.posterUrl) ||
+                    entry.poster ||
+                    (cwCatalogItem && (cwIsMovie ? cwCatalogItem.streamIcon : cwCatalogItem.cover)) ||
+                    '';
+                var cwYearHint = (cwCatalogItem && cwCatalogItem.year) || '';
+                var cwRawTitle = (cwCatalogItem && cwCatalogItem.name) || entry.title || '';
+
                 var card = G.Components.createPosterCard({
                     title: entry.title,
-                    posterUrl: entry.poster,
-                    subtitle: entry.subtitle
+                    posterUrl: cwPosterUrl,
+                    subtitle: entry.subtitle,
+                    fallbackPosterLoader: function () {
+                        return appState.resolvePosterFallback(cwMediaType, cwTargetId, cwRawTitle, cwYearHint);
+                    }
                 }, function () {
                     if (entry.type === 'movie') {
                         var m = moviesById[entry.id];
