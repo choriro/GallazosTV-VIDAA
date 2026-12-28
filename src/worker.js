@@ -5,7 +5,11 @@
 
 import { connect } from 'cloudflare:sockets';
 
-const STATIC_ORIGIN = 'https://raw.githubusercontent.com/choriro/GallazosTV-VIDAA/main/public';
+const STATIC_ORIGINS = [
+    'https://raw.githubusercontent.com/choriro/GallazosTV-VIDAA/main/public',
+    'https://choriro.github.io/GallazosTV-VIDAA',
+    'https://cdn.jsdelivr.net/gh/choriro/GallazosTV-VIDAA@main/public'
+];
 
 const WEB_BROWSER_HOSTS = [
     'rottentomatoes.com',
@@ -617,20 +621,31 @@ async function handleStaticAsset(request, env) {
     }
 
     const isMediaAsset = pathname.startsWith('/assets/');
-    const upstreamUrl = STATIC_ORIGIN + pathname + (isMediaAsset ? '' : '?v=1.0.4b');
-    const upstreamResp = await fetch(upstreamUrl, {
-        headers: { 'User-Agent': 'GallazosTV-VIDAA-Edge/1.0' },
-        cf: {
-            cacheEverything: true,
-            cacheTtlByStatus: {
-                '200-299': isMediaAsset ? 86400 : 120,
-                '404': 0,
-                '500-599': 0
+    const cacheBust = isMediaAsset ? '' : '?v=1.0.4c';
+    let upstreamResp = null;
+    for (let i = 0; i < STATIC_ORIGINS.length; i++) {
+        const candidateUrl = STATIC_ORIGINS[i] + pathname + cacheBust;
+        try {
+            const resp = await fetch(candidateUrl, {
+                headers: { 'User-Agent': 'GallazosTV-VIDAA-Edge/1.0' },
+                cf: {
+                    cacheEverything: true,
+                    cacheTtlByStatus: {
+                        '200-299': isMediaAsset ? 86400 : 300,
+                        '404': 0,
+                        '500-599': 0
+                    }
+                }
+            });
+            if (resp && resp.ok) {
+                upstreamResp = resp;
+                break;
             }
-        }
-    });
+            try { if (resp && resp.body) await resp.body.cancel(); } catch {}
+        } catch {}
+    }
 
-    if (!upstreamResp.ok) {
+    if (!upstreamResp) {
         return new Response('Not Found', { status: 404, headers: corsHeaders({ 'Content-Type': 'text/plain' }) });
     }
 
