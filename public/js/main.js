@@ -2,7 +2,7 @@
     'use strict';
 
     var G = global.Gallazos;
-    G.APP_VERSION = '1.0.6';
+    G.APP_VERSION = '1.0.7';
     var LAST_ERROR_KEY = 'gallazos_last_error_v1';
 
     // Real viewport lazy-image hydrator for Tizen 3.0–5.5 (Chromium M47–M76 ignores <img loading="lazy">)

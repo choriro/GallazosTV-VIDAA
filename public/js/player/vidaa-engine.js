@@ -748,7 +748,7 @@
                     return;
                 }
                 // Fallback for Chromium/VIDAA without native video.audioTracks:
-                // Zero-shift MKV EBML track masking in Cloudflare Worker (&audio_track=<trackNumber>)
+                // Zero-shift MKV EBML TrackEntry reordering in Cloudflare Worker (&audio_track=<trackNumber>)
                 if (idx >= 200 && currentProbedTracks && currentProbedTracks.container === 'mkv' && Array.isArray(currentProbedTracks.audio)) {
                     var probedIdx = idx - 200;
                     var chosen = currentProbedTracks.audio[probedIdx];
@@ -757,20 +757,32 @@
                         selectedMkvAudioTrackNum = chosen.trackNumber;
                         var sid = openSessionId;
                         var activeAtt = attempts[attemptIdx] || { url: currentUrl, kind: 'NATIVE_VIDEO', useProxy: true, useAltUa: false };
+                        var chosenCodec = String(chosen.codec || '').toUpperCase();
+                        var likelyUnsupportedDesktopCodec = false;
+                        if (v && typeof v.canPlayType === 'function') {
+                            if (chosenCodec.indexOf('EAC3') !== -1 || chosenCodec.indexOf('EC-3') !== -1) {
+                                likelyUnsupportedDesktopCodec = !v.canPlayType('audio/mp4; codecs="ec-3"');
+                            } else if (chosenCodec.indexOf('AC3') !== -1 || chosenCodec.indexOf('AC-3') !== -1) {
+                                likelyUnsupportedDesktopCodec = !v.canPlayType('audio/mp4; codecs="ac-3"');
+                            } else if (chosenCodec.indexOf('DTS') !== -1 || chosenCodec.indexOf('TRUEHD') !== -1) {
+                                likelyUnsupportedDesktopCodec = true;
+                            }
+                        }
                         var reloadAtt = {
                             url: currentUrl,
                             kind: 'NATIVE_VIDEO',
                             useProxy: true,
                             useAltUa: !!activeAtt.useAltUa,
                             audioTrackNum: chosen.trackNumber,
-                            statusLabel: 'Cambiando pista de audio…'
+                            statusLabel: likelyUnsupportedDesktopCodec
+                                ? 'Cambiando audio (Dolby/DTS: depende de soporte del navegador/TV)…'
+                                : 'Cambiando pista de audio…'
                         };
-                        if (callbacks.onFallback) callbacks.onFallback('Cambiando pista de audio…');
+                        if (callbacks.onFallback) callbacks.onFallback(reloadAtt.statusLabel);
                         stopInternal(false, true);
                         startHtml5Attempt(reloadAtt, resumeMs, sid, function () {
-                            // If browser doesn't support the selected audio codec (e.g. DTS/TrueHD), fall back gracefully
                             selectedMkvAudioTrackNum = 0;
-                            if (callbacks.onFallback) callbacks.onFallback('Códec de audio no soportado en navegador; volviendo a pista principal…');
+                            if (callbacks.onFallback) callbacks.onFallback('Códec de audio no soportado en este navegador; volviendo a pista principal…');
                             stopInternal(false, true);
                             startHtml5Attempt({ url: currentUrl, kind: 'NATIVE_VIDEO', useProxy: true, useAltUa: !!activeAtt.useAltUa, audioTrackNum: 0 }, resumeMs, sid, null);
                             return true;

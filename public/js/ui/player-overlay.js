@@ -10,8 +10,9 @@
         var subEl = document.getElementById('subtitle-overlay');
         if (subEl) {
             var txt = playerController.state.subtitleText;
+            var controlsOpen = navController.playerOverlay !== G.PlayerOverlayState.None;
             subEl.textContent = txt || '';
-            subEl.className = 'subtitle-overlay' + (isFullscreen && txt ? ' visible' : '');
+            subEl.className = 'subtitle-overlay' + (isFullscreen && txt ? ' visible' : '') + (controlsOpen ? ' controls-open' : '');
         }
         if (!isFullscreen) return;
 

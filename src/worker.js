@@ -143,10 +143,11 @@ function findCrlf(buf, start) {
     return -1;
 }
 
-// --- Zero-shift Matroska (MKV) EBML Audio Track Masking ---
-// Turns unwanted audio TrackEntry (0xAE) elements into spec-compliant EBML Void (0xEC)
-// elements of the EXACT SAME BYTE LENGTH (0 bytes added/removed) so SeekHead, Cues,
-// Content-Length, and HTTP Range offsets across multi-GB MKVs stay 100% intact.
+// --- Zero-shift Matroska (MKV) EBML Audio Track Reordering ---
+// Moves the chosen audio TrackEntry (0xAE) to the FIRST audio slot inside Tracks (0x1654AE6B),
+// sets its FlagDefault (0x88) to 1 and other audio tracks' FlagDefault to 0, while preserving
+// ALL TrackEntry elements and the EXACT SAME BYTE LENGTH (0 bytes added/removed) so FFmpeg
+// never hits demuxer seek errors on SimpleBlocks and SeekHead/Cues/Range offsets stay 100% intact.
 function readEbmlVint(bytes, pos, limit, keepMarker) {
     if (pos >= limit) return null;
     const b0 = bytes[pos];
@@ -213,10 +214,12 @@ function patchMkvAudioHeaderInPlace(buf, keepTrackNum) {
                 return { status: 'need_more', neededBytes: tracksEnd };
             }
             const limit = Math.min(len, tracksEnd);
-            const audioEntries = [];
+            const children = [];
+            const audioChildren = [];
+            let firstAudioChildIdx = -1;
             let tpos = pos;
             while (tpos < limit) {
-                const entryIdOffset = tpos;
+                const childStart = tpos;
                 const tid = readEbmlVint(buf, tpos, limit, true);
                 if (!tid) break;
                 tpos += tid.length;
@@ -224,10 +227,11 @@ function patchMkvAudioHeaderInPlace(buf, keepTrackNum) {
                 if (!tsz) break;
                 tpos += tsz.length;
                 const tEnd = tsz.unknown ? limit : Math.min(limit, tpos + tsz.value);
+                let isAudio = false;
+                let trackNumber = 0;
+                let flagDefaultRelOff = -1;
                 if (tid.value === 0xAE && !tsz.unknown) {
-                    let trackNumber = 0;
                     let trackType = 0;
-                    let flagDefaultOff = -1;
                     let epos = tpos;
                     while (epos < tEnd) {
                         const eid = readEbmlVint(buf, epos, tEnd, true);
@@ -239,27 +243,64 @@ function patchMkvAudioHeaderInPlace(buf, keepTrackNum) {
                         const eEnd = esz.unknown ? tEnd : Math.min(tEnd, epos + esz.value);
                         if (eid.value === 0xD7) trackNumber = readEbmlUint(buf, epos, eEnd);
                         else if (eid.value === 0x83) trackType = readEbmlUint(buf, epos, eEnd);
-                        else if (eid.value === 0x88 && (eEnd - epos) === 1) flagDefaultOff = epos;
+                        else if (eid.value === 0x88 && (eEnd - epos) === 1) flagDefaultRelOff = epos - childStart;
                         epos = eEnd;
                     }
                     if (trackType === 2 && trackNumber > 0) {
-                        audioEntries.push({ entryIdOffset, trackNumber, flagDefaultOff });
+                        isAudio = true;
+                        if (firstAudioChildIdx < 0) firstAudioChildIdx = children.length;
                     }
                 }
+                const entry = {
+                    start: childStart,
+                    end: tEnd,
+                    isAudio,
+                    trackNumber,
+                    flagDefaultRelOff
+                };
+                children.push(entry);
+                if (isAudio) audioChildren.push(entry);
                 tpos = tEnd;
             }
-            const hasTarget = audioEntries.some(e => e.trackNumber === keepTrackNum);
-            if (hasTarget && audioEntries.length > 1) {
-                for (let i = 0; i < audioEntries.length; i++) {
-                    const ae = audioEntries[i];
-                    if (ae.trackNumber !== keepTrackNum) {
-                        // Replace 1-byte TrackEntry ID (0xAE) with 1-byte EBML Void ID (0xEC)
-                        buf[ae.entryIdOffset] = 0xEC;
-                    } else if (ae.flagDefaultOff >= 0) {
-                        buf[ae.flagDefaultOff] = 1;
+            const trailingStart = tpos;
+            const targetAudio = audioChildren.find(e => e.trackNumber === keepTrackNum);
+            if (targetAudio && audioChildren.length > 1) {
+                const payloadLen = limit - pos;
+                const rebuilt = new Uint8Array(payloadLen);
+                let outOff = 0;
+
+                const appendChild = (ch, forceDefaultVal) => {
+                    const slice = buf.slice(ch.start, ch.end);
+                    if (forceDefaultVal !== null && ch.flagDefaultRelOff >= 0 && ch.flagDefaultRelOff < slice.byteLength) {
+                        slice[ch.flagDefaultRelOff] = forceDefaultVal;
                     }
+                    rebuilt.set(slice, outOff);
+                    outOff += slice.byteLength;
+                };
+
+                // 1. Non-audio children before the first audio track (e.g. CRC-32, Video)
+                for (let i = 0; i < firstAudioChildIdx; i++) {
+                    if (!children[i].isAudio) appendChild(children[i], null);
                 }
-                return { status: 'patched' };
+                // 2. Chosen audio TrackEntry FIRST with FlagDefault = 1
+                appendChild(targetAudio, 1);
+                // 3. All other audio TrackEntry elements with FlagDefault = 0
+                for (let i = 0; i < audioChildren.length; i++) {
+                    if (audioChildren[i] !== targetAudio) appendChild(audioChildren[i], 0);
+                }
+                // 4. Remaining non-audio children after the first audio track (e.g. Subtitles)
+                for (let i = firstAudioChildIdx; i < children.length; i++) {
+                    if (!children[i].isAudio) appendChild(children[i], null);
+                }
+                // 5. Any unparsed trailing bytes (if any) to guarantee exact byte-length preservation
+                if (trailingStart < limit) {
+                    rebuilt.set(buf.subarray(trailingStart, limit), outOff);
+                    outOff += (limit - trailingStart);
+                }
+                if (outOff === payloadLen) {
+                    buf.set(rebuilt, pos);
+                    return { status: 'patched' };
+                }
             }
             return { status: 'unchanged' };
         }
@@ -818,7 +859,7 @@ async function handleStaticAsset(request, env) {
     }
 
     const isMediaAsset = pathname.startsWith('/assets/');
-    const cacheBust = isMediaAsset ? '' : '?v=1.0.6';
+    const cacheBust = isMediaAsset ? '' : '?v=1.0.7';
     let upstreamResp = null;
     for (let i = 0; i < STATIC_ORIGINS.length; i++) {
         const candidateUrl = STATIC_ORIGINS[i] + pathname + cacheBust;
@@ -868,9 +909,9 @@ export default {
             return new Response(JSON.stringify({
                 ok: true,
                 app: 'GallazosTV-VIDAA',
-                version: '1.0.6',
+                version: '1.0.7',
                 sockets: true,
-                mkvAudioMask: true,
+                mkvAudioReorder: true,
                 vodRangeSlicing: true,
                 reference: 'Android TV v1.7.16 (1048f80)'
             }), {
